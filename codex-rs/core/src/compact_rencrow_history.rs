@@ -1,7 +1,10 @@
+// Modified by RenCrow Switch Core, 2026-11-21.
 // Modified by RenCrow Switch Core, 2026-09-22.
 //! Adapt owner-reconstructed history without guessing human provenance.
 use codex_history::CodexHarnessMetadata;
+use codex_history::ObservationReference;
 use codex_history::ResponseItemEnvelope;
+use codex_history::archive_reference::content_sha256;
 use codex_history::compaction_candidate::CandidateInput;
 use codex_history::compaction_candidate::CandidateRecord;
 use codex_history::compaction_candidate::Origin;
@@ -15,6 +18,14 @@ use codex_rollout::PreparedCompactionSources;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
+
+/// Identify the exact host-owned developer fragment whose next-action value is last-write-wins.
+///
+/// Content kind, role, and an otherwise-default harness sidecar distinguish this runtime state
+/// from client-authored, mixed-kind, or otherwise opaque messages that must remain fail-closed.
+pub(super) fn is_host_autonomous_completion_continue(envelope: &ResponseItemEnvelope) -> bool {
+    crate::context::AutonomousCompletionContinue::is_host_generated(envelope)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CompletedWorkProjection {
@@ -94,11 +105,44 @@ pub(super) fn capture(
                 );
             }
         }
+        let blocked = if let Some(blocked) = output
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.rencrow_blocked_tool_call.as_deref())
+        {
+            let (output_call_id, body) = match &output.item {
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(call_id),
+                    output,
+                    ..
+                }
+                | ResponseItem::CustomToolCallOutput {
+                    call_id, output, ..
+                } => (call_id.as_str(), output.text_content()),
+                _ => return Err("blocked tool output is not a textual result".into()),
+            };
+            let Some(body) = body else {
+                return Err("blocked tool output has no canonical text body".into());
+            };
+            let reference =
+                ObservationReference::new(thread_id, output_call_id, content_sha256(body));
+            if output_call_id != blocked.observation.call_id || !blocked.validates(&reference) {
+                return Err(
+                    "blocked tool metadata differs from its completed call and output".into(),
+                );
+            }
+            true
+        } else {
+            false
+        };
         if completed_work_records
-            .insert(pair.call_index, (pair.call_text.as_str(), true))
+            .insert(pair.call_index, (pair.call_text.as_str(), true, false))
             .is_some()
             || completed_work_records
-                .insert(pair.output_index, (pair.output_text.as_str(), false))
+                .insert(
+                    pair.output_index,
+                    (pair.output_text.as_str(), false, blocked),
+                )
                 .is_some()
         {
             return Err("completed work history index is duplicated".into());
@@ -108,6 +152,7 @@ pub(super) fn capture(
     let mut records = Vec::new();
     let mut prior_invalidations = Vec::new();
     for (index, envelope) in items.iter().enumerate() {
+        let host_autonomous_completion_continue = is_host_autonomous_completion_continue(envelope);
         if let Some(value) = envelope
             .metadata
             .as_ref()
@@ -131,7 +176,8 @@ pub(super) fn capture(
             text: String::new(),
             protected: vec![],
             execution_evidence: false,
-            opaque: Some(json!({"item":envelope.item,"metadata":envelope.metadata})),
+            opaque: (!host_autonomous_completion_continue)
+                .then(|| json!({"item":envelope.item,"metadata":envelope.metadata})),
         };
         if let ResponseItem::Message {
             role,
@@ -161,29 +207,30 @@ pub(super) fn capture(
             let kinds = internal_chat_message_metadata_passthrough
                 .as_ref()
                 .and_then(|m| m.content_item_kinds.as_ref());
-            let host = kinds.is_some_and(|kinds| {
-                !kinds.is_empty()
-                    && kinds.len() == content.len()
-                    && kinds.iter().all(|kind| {
-                        // Runtime-owned `<codex_internal_context>` fragments (goal steering and
-                        // the compaction timeline) are host context, never user input.
-                        kind.0.ends_with(".internal_context")
-                            || matches!(
-                                kind.0.as_str(),
-                                "agents_md.instructions"
-                                    | "environments.environment_context"
-                                    | "host_skills.instructions"
-                                    | "permissions.instructions"
-                                    | "multi_agent.usage_hint"
-                                    | "generic.developer_instructions"
-                                    | "managed_config.developer_instructions"
-                                    | "collaboration_mode.instructions"
-                                    | "persistent_mode.instructions"
-                                    | "multi_agent.mode_instructions"
-                                    | "apps.instructions"
-                            )
-                    })
-            });
+            let host = host_autonomous_completion_continue
+                || kinds.is_some_and(|kinds| {
+                    !kinds.is_empty()
+                        && kinds.len() == content.len()
+                        && kinds.iter().all(|kind| {
+                            // Runtime-owned `<codex_internal_context>` fragments (goal steering
+                            // and the compaction timeline) are host context, never user input.
+                            kind.0.ends_with(".internal_context")
+                                || matches!(
+                                    kind.0.as_str(),
+                                    "agents_md.instructions"
+                                        | "environments.environment_context"
+                                        | "host_skills.instructions"
+                                        | "permissions.instructions"
+                                        | "multi_agent.usage_hint"
+                                        | "generic.developer_instructions"
+                                        | "managed_config.developer_instructions"
+                                        | "collaboration_mode.instructions"
+                                        | "persistent_mode.instructions"
+                                        | "multi_agent.mode_instructions"
+                                        | "apps.instructions"
+                                )
+                        })
+                });
             let summary = role == "user"
                 && (metadata.is_some_and(|m| m.rencrow_compaction.is_some())
                     || kinds.is_some_and(|kinds| {
@@ -210,7 +257,14 @@ pub(super) fn capture(
                 if text_only {
                     record.opaque = None;
                 }
-            } else if (role == "assistant" || summary) && text_only {
+            } else if (role == "assistant"
+                && assistant_metadata_is_ordinary(
+                    internal_chat_message_metadata_passthrough,
+                    metadata,
+                )
+                || summary)
+                && text_only
+            {
                 record.origin = Origin::Work;
                 record.opaque = None;
             } else if host && metadata.is_none_or(|m| !m.client_authored) {
@@ -278,12 +332,12 @@ pub(super) fn capture(
             });
             record.text = output.body.to_text().unwrap_or_default();
         }
-        if let Some((text, is_call)) = completed_work_records.get(&index) {
+        if let Some((text, is_call, blocked)) = completed_work_records.get(&index) {
             record.origin = Origin::Work;
             record.role = "assistant".into();
             record.text = (*text).to_owned();
             record.opaque = None;
-            if *is_call {
+            if *is_call || *blocked {
                 record.execution_evidence = false;
             }
         }
@@ -298,6 +352,30 @@ pub(super) fn capture(
     };
     input.snapshot()?;
     Ok(input)
+}
+
+fn assistant_metadata_is_ordinary(
+    passthrough: &Option<InternalChatMessageMetadataPassthrough>,
+    harness: Option<&CodexHarnessMetadata>,
+) -> bool {
+    let ordinary_passthrough = passthrough.as_ref().is_none_or(|metadata| {
+        let mut remaining = metadata.clone();
+        remaining.turn_id = None;
+        remaining.create_time = None;
+        // The Responses adapter uses this sole sentinel when an ordinary text item has no
+        // dedicated content kind. Preserve all meaningful/non-default kind metadata.
+        if remaining
+            .content_item_kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.iter().all(|kind| kind.0 == "unknown"))
+        {
+            remaining.content_item_kinds = None;
+        }
+        remaining == InternalChatMessageMetadataPassthrough::default()
+    });
+    let ordinary_harness =
+        harness.is_none_or(|metadata| metadata == &CodexHarnessMetadata::default());
+    ordinary_passthrough && ordinary_harness
 }
 
 #[cfg(test)]

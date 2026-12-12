@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::agent::child_monitor::SamplingTimingEvent;
 use crate::client::ModelClientSession;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
@@ -43,6 +44,7 @@ use crate::session::turn_context::TurnContext;
 use crate::skills::emit_explicit_skill_invocations;
 use crate::stream_events_utils::HandleOutputCtx;
 use crate::stream_events_utils::InFlightFuture;
+use crate::stream_events_utils::ResponseTerminalState;
 use crate::stream_events_utils::TurnItemContributorPolicy;
 use crate::stream_events_utils::finalize_non_tool_response_item;
 use crate::stream_events_utils::handle_non_tool_response_item;
@@ -139,6 +141,29 @@ use tracing::warn;
 
 const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
 
+fn turn_end_autonomous_completion_action(
+    plan_review_previous_plan: Option<&str>,
+    current_review_scope_reason: Option<&str>,
+    recorded_next_action: Option<&str>,
+) -> String {
+    if let Some(previous_plan) = plan_review_previous_plan {
+        format!(
+            "Review why acceptance conditions remain open. Call task_context_boundary plan_review with previous_plan exactly `{previous_plan}`, a distinct revised_plan, and an evidence-based reason. Do not reset product progress."
+        )
+    } else if let Some(reason) = current_review_scope_reason {
+        let recorded_next_action = recorded_next_action.unwrap_or("No next action is recorded");
+        format!(
+            "Current host review status: {reason} Saved next action: {recorded_next_action}. Reconcile current host status, review dependency readiness, and accepted execution receipts before choosing the next step. If an Update is needed, carry forward existing accepted task execution evidence unchanged."
+        )
+    } else {
+        recorded_next_action
+            .unwrap_or(
+                "recover terminal child results, select the next ready unit, or review the plan",
+            )
+            .into()
+    }
+}
+
 /// Explicit MCP startup requirements retained across restarts within one user turn.
 #[derive(Default)]
 pub(crate) struct McpStartupRequirements {
@@ -177,6 +202,8 @@ pub(crate) async fn run_turn(
 
     let mut client_session =
         prewarmed_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
+    sess.remember_parent_handoff_input(&turn_context, &input)
+        .await;
     // TODO(ccunningham): Pre-turn compaction runs before context updates and the
     // new user message are recorded. Estimate pending incoming items (context
     // diffs/full reinjection + user input) and trigger compaction preemptively
@@ -190,7 +217,7 @@ pub(crate) async fn run_turn(
     .await
     {
         // Compaction runs before the new input is recorded, so preserve it on every failure.
-        run_hooks_and_record_inputs(
+        let stopped = run_hooks_and_record_inputs(
             &sess,
             &turn_context,
             &turn_context.capture_current_model_info(),
@@ -198,6 +225,17 @@ pub(crate) async fn run_turn(
             PersistContext::Standard,
         )
         .await;
+        let preserved = if stopped {
+            super::completion_persistence::parent_handoff::runtime::PreservedHandoffInput::Stopped
+        } else {
+            super::completion_persistence::parent_handoff::runtime::PreservedHandoffInput::Accepted
+        };
+        if let Err(error) = sess
+            .finalize_parent_handoff_input(&turn_context, preserved)
+            .await
+        {
+            tracing::warn!(%error, "pre-turn parent handoff blocked; original input retained");
+        }
         if matches!(err.details(), CodexErrorDetails::TurnAborted) {
             return Err(err);
         }
@@ -409,11 +447,31 @@ pub(crate) async fn run_turn(
 
     let mut last_agent_message: Option<String> = None;
     let mut stop_hook_active = false;
+    let mut child_recovery_attempts = 0;
+    let mut completion_recovery_attempts = 0;
     // Although from the perspective of codex.rs, TurnDiffTracker has the lifecycle of a Task which contains
     // many turns, from the perspective of the user, it is a single turn.
+    let turn_state = {
+        let active = sess.active_turn.lock().await;
+        active.as_ref().map(|turn| Arc::clone(&turn.turn_state))
+    };
+    let inherited_tracker = if let Some(state) = &turn_state {
+        state
+            .lock()
+            .await
+            .rencrow_execution_guard
+            .take_handoff_diff_tracker()
+            .map_err(CodexErr::Fatal)?
+    } else {
+        None
+    };
     let turn_diff_tracker = Arc::new(tokio::sync::Mutex::new(
-        TurnDiffTracker::with_environment_display_roots(display_roots),
+        inherited_tracker
+            .unwrap_or_else(|| TurnDiffTracker::with_environment_display_roots(display_roots)),
     ));
+    if let Some(state) = turn_state {
+        state.lock().await.rencrow_handoff_diff_tracker = Some(Arc::clone(&turn_diff_tracker));
+    }
 
     // `ModelClientSession` is turn-scoped and caches WebSocket + sticky routing state, so we reuse
     // one instance across retries within this turn.
@@ -459,6 +517,31 @@ pub(crate) async fn run_turn(
         )
         .await;
 
+        let common_harness_active = if let Some((_, common)) = sess
+            .common_harness_turn_state(&turn_context)
+            .await
+            .map_err(CodexErr::Stream)?
+        {
+            if let Some(message) =
+                super::common_harness_completion::common_harness_stop_reason(&common)
+            {
+                let model_info = turn_context.capture_current_model_info();
+                if let Some(result) = sess
+                    .emit_common_harness_terminal_result(&turn_context, model_info.as_ref())
+                    .await
+                    .map_err(CodexErr::Fatal)?
+                {
+                    last_agent_message = Some(result);
+                }
+                sess.send_event(&turn_context, EventMsg::Warning(WarningEvent { message }))
+                    .await;
+                break;
+            }
+            true
+        } else {
+            false
+        };
+
         // Capture once so context, advertised tools, and tool calls share one request view.
         let step_context = match next_step_context.take() {
             Some(step_context) if pending_input.is_empty() => step_context,
@@ -497,6 +580,77 @@ pub(crate) async fn run_turn(
                 .await?
             }
         };
+        if sess
+            .is_autonomous_completion_turn(&turn_context.sub_id)
+            .await
+            && sess.autonomous_completion_paused().await
+        {
+            return Err(CodexErr::TurnAborted);
+        }
+        if turn_context.config.rencrow_autonomous_completion
+            && !common_harness_active
+            && matches!(
+                &turn_context.session_source,
+                SessionSource::Cli | SessionSource::VSCode | SessionSource::Exec
+            )
+            && sess.autonomous_completion_plan_review_due().await
+            && !sess
+                .autonomous_completion_has_unresolved_work(&turn_context.session_source)
+                .await
+        {
+            let root_task_id = match sess.active_task_scope().await {
+                Some(scope) => Some(scope.root_task_id),
+                None => sess
+                    .latest_rencrow_task_state()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|state| state.boundary.root_task_id),
+            };
+            if let Some(root_task_id) = root_task_id
+                && let Some(contract) = sess.rencrow_completion_state(&root_task_id).await
+            {
+                let boundary_revision = sess
+                    .latest_rencrow_task_state()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|state| state.boundary.revision)
+                    .unwrap_or(0);
+                let event_key = format!(
+                    "plan-review:{}:{}:{}:{}:{}",
+                    boundary_revision,
+                    contract.contract_revision,
+                    contract.units_completed_since_review,
+                    contract.plan_review_at.unwrap_or_default(),
+                    Session::autonomous_completion_action_digest(&contract),
+                );
+                if sess
+                    .mark_autonomous_completion_continued(&turn_context.sub_id, &event_key)
+                    .await
+                {
+                    let previous_plan = contract
+                        .next_action
+                        .as_deref()
+                        .unwrap_or("No plan recorded");
+                    let item = crate::context::ContextualUserFragment::into_boxed_response_item(
+                        Box::new(crate::context::AutonomousCompletionContinue {
+                            next_action: format!(
+                                "Review why acceptance conditions remain open. Call task_context_boundary plan_review with previous_plan exactly `{previous_plan}`, a distinct revised_plan, and an evidence-based reason. Do not reset product progress."
+                            ),
+                        }),
+                    );
+                    sess.record_response_item_and_emit_turn_item(
+                        &turn_context,
+                        &step_context.settings.model_info,
+                        item,
+                    )
+                    .await;
+                    last_agent_message = None;
+                    continue;
+                }
+            }
+        }
         let sampling_request_result: CodexResult<_> = async {
             super::time_reminder::maybe_record_current_time_reminder(
                 sess.as_ref(),
@@ -521,6 +675,18 @@ pub(crate) async fn run_turn(
             }
             .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
             .await;
+
+            let active_turn_state = {
+                let active = sess.active_turn.lock().await;
+                active.as_ref().map(|active| Arc::clone(&active.turn_state))
+            };
+            if let Some(active_turn_state) = active_turn_state {
+                active_turn_state
+                    .lock()
+                    .await
+                    .rencrow_execution_guard
+                    .arm_fatal_on_next_budget_refusal();
+            }
 
             run_sampling_request(
                 Arc::clone(&sess),
@@ -599,8 +765,39 @@ pub(crate) async fn run_turn(
                     );
                 }
 
+                let context_window_requested = sess.take_new_context_window_request().await;
+                let task_boundary_committed = sess
+                    .take_task_boundary_committed_turn(&turn_context.sub_id)
+                    .await;
+                if let Some(result) = sess
+                    .common_harness_checkpoint_result(
+                        &turn_context,
+                        task_boundary_committed,
+                        has_pending_input,
+                    )
+                    .await
+                    .map_err(CodexErr::Fatal)?
+                {
+                    sess.record_response_item_and_emit_turn_item(
+                        &turn_context,
+                        &step_context.settings.model_info,
+                        ResponseItem::Message {
+                            id: None,
+                            role: "assistant".into(),
+                            content: vec![ContentItem::OutputText {
+                                text: result.clone(),
+                            }],
+                            phase: Some(codex_protocol::models::MessagePhase::FinalAnswer),
+                            internal_chat_message_metadata_passthrough: None,
+                        },
+                    )
+                    .await;
+                    last_agent_message = Some(result);
+                    break;
+                }
                 let should_roll_over = needs_follow_up
-                    && (sess.take_new_context_window_request().await || token_limit_reached);
+                    && (token_limit_reached
+                        || (context_window_requested && !task_boundary_committed));
                 let allow_auto_compact_fallback = !should_roll_over && !token_limit_reached;
                 super::token_budget::maybe_record(
                     sess.as_ref(),
@@ -643,6 +840,245 @@ pub(crate) async fn run_turn(
 
                 if !needs_follow_up {
                     last_agent_message = sampling_request_last_agent_message;
+                    if let Some(prompt) = crate::rencrow_execution_guard::child_recovery_prompt(
+                        &sess,
+                        &turn_context,
+                        &mut child_recovery_attempts,
+                    )
+                    .await
+                    {
+                        sess.send_event(
+                            &turn_context,
+                            EventMsg::Warning(WarningEvent {
+                                message: prompt.clone(),
+                            }),
+                        )
+                        .await;
+                        let item = ResponseItem::Message {
+                            id: None,
+                            role: "developer".to_string(),
+                            content: vec![ContentItem::InputText { text: prompt }],
+                            phase: None,
+                            internal_chat_message_metadata_passthrough: None,
+                        };
+                        sess.record_response_item_and_emit_turn_item(
+                            &turn_context,
+                            &step_context.settings.model_info,
+                            item,
+                        )
+                        .await;
+                        last_agent_message = None;
+                        continue;
+                    }
+                    let common_harness_decision = sess
+                        .common_harness_turn_end_gate(&turn_context)
+                        .await
+                        .map_err(CodexErr::Stream)?;
+                    if matches!(
+                        &common_harness_decision,
+                        super::common_harness_completion::CommonHarnessTurnEndDecision::Stopped { .. }
+                            | super::common_harness_completion::CommonHarnessTurnEndDecision::Completed { .. }
+                    ) && let Some(result) = sess.common_harness_terminal_result(&turn_context)
+                        .await.map_err(CodexErr::Fatal)? {
+                        sess.record_response_item_and_emit_turn_item(
+                            &turn_context,
+                            &step_context.settings.model_info,
+                            ResponseItem::Message {
+                                id: None,
+                                role: "assistant".into(),
+                                content: vec![ContentItem::OutputText { text: result.clone() }],
+                                phase: Some(codex_protocol::models::MessagePhase::FinalAnswer),
+                                internal_chat_message_metadata_passthrough: None,
+                            },
+                        ).await;
+                        last_agent_message = Some(result);
+                    }
+                    let common_harness_terminal = match common_harness_decision {
+                        super::common_harness_completion::CommonHarnessTurnEndDecision::Legacy => false,
+                        super::common_harness_completion::CommonHarnessTurnEndDecision::Continue { next_action } => {
+                            let item = crate::context::ContextualUserFragment::into_boxed_response_item(
+                                Box::new(crate::context::AutonomousCompletionContinue { next_action }),
+                            );
+                            sess.record_response_item_and_emit_turn_item(&turn_context,
+                                &step_context.settings.model_info, item).await;
+                            last_agent_message = None;
+                            continue;
+                        }
+                        super::common_harness_completion::CommonHarnessTurnEndDecision::Stopped { reason, .. } => {
+                            sess.send_event(&turn_context, EventMsg::Warning(WarningEvent { message:reason })).await;
+                            break;
+                        }
+                        super::common_harness_completion::CommonHarnessTurnEndDecision::Completed { .. } => true,
+                    };
+                    if turn_context.config.rencrow_autonomous_completion
+                        && !common_harness_terminal
+                        && matches!(
+                            &turn_context.session_source,
+                            SessionSource::Cli | SessionSource::VSCode | SessionSource::Exec
+                        )
+                        && let Some((root_task_id, _)) =
+                            sess.autonomous_completion_current_state().await
+                        && let Err(error) = sess
+                            .reconcile_rencrow_completion_evidence(&root_task_id)
+                            .await
+                    {
+                        tracing::warn!(%error, "autonomous completion evidence reconcile failed at turn end");
+                        return Err(CodexErr::Stream(error));
+                    }
+                    if turn_context.config.rencrow_autonomous_completion
+                        && !common_harness_terminal
+                        && matches!(
+                            &turn_context.session_source,
+                            SessionSource::Cli | SessionSource::VSCode | SessionSource::Exec
+                        )
+                        && sess.autonomous_completion_pending().await
+                        && !sess
+                            .autonomous_completion_has_unresolved_work(&turn_context.session_source)
+                            .await
+                    {
+                        let root_task_id = match sess.active_task_scope().await {
+                            Some(scope) => Some(scope.root_task_id),
+                            None => sess
+                                .latest_rencrow_task_state()
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|state| state.boundary.root_task_id),
+                        };
+                        let contract = if let Some(root_task_id) = root_task_id {
+                            sess.rencrow_completion_state(&root_task_id).await
+                        } else {
+                            None
+                        };
+                        if let Some(contract) = contract {
+                            let boundary_revision = sess
+                                .latest_rencrow_task_state()
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|state| state.boundary.revision)
+                                .unwrap_or(0);
+                            let plan_review_due =
+                                sess.autonomous_completion_plan_review_due().await;
+                            let current_review_scope_reason = if plan_review_due {
+                                None
+                            } else {
+                                sess.autonomous_completion_current_review_scope_reason()
+                                    .await
+                            };
+                            let event_key = if plan_review_due {
+                                format!(
+                                    "plan-review:{}:{}:{}:{}:{}",
+                                    boundary_revision,
+                                    contract.contract_revision,
+                                    contract.units_completed_since_review,
+                                    contract.plan_review_at.unwrap_or_default(),
+                                    Session::autonomous_completion_action_digest(&contract),
+                                )
+                            } else {
+                                format!(
+                                    "turn-end:{}:{}",
+                                    boundary_revision,
+                                    Session::autonomous_completion_action_digest(&contract),
+                                )
+                            };
+                            if sess
+                                .mark_autonomous_completion_continued(
+                                    &turn_context.sub_id,
+                                    &event_key,
+                                )
+                                .await
+                            {
+                                let previous_plan = contract
+                                    .next_action
+                                    .as_deref()
+                                    .unwrap_or("No plan recorded");
+                                let action = turn_end_autonomous_completion_action(
+                                    plan_review_due.then_some(previous_plan),
+                                    current_review_scope_reason.as_deref(),
+                                    contract.next_action.as_deref(),
+                                );
+                                let item = crate::context::ContextualUserFragment::into_boxed_response_item(
+                                    Box::new(crate::context::AutonomousCompletionContinue {
+                                        next_action: action,
+                                    }),
+                                );
+                                sess.record_response_item_and_emit_turn_item(
+                                    &turn_context,
+                                    &step_context.settings.model_info,
+                                    item,
+                                )
+                                .await;
+                                last_agent_message = None;
+                                continue;
+                            }
+                        }
+                    }
+                    if turn_context.config.rencrow_autonomous_completion
+                        && !common_harness_terminal
+                        && matches!(
+                            &turn_context.session_source,
+                            SessionSource::Cli | SessionSource::VSCode | SessionSource::Exec
+                        )
+                        && !sess
+                            .autonomous_completion_has_unresolved_work(&turn_context.session_source)
+                            .await
+                        && sess
+                            .mark_autonomous_completion_bootstrap(&turn_context.sub_id)
+                            .await
+                            .is_some()
+                    {
+                        let item = crate::context::ContextualUserFragment::into_boxed_response_item(
+                            Box::new(crate::context::AutonomousCompletionRegister),
+                        );
+                        sess.record_response_item_and_emit_turn_item(
+                            &turn_context,
+                            &step_context.settings.model_info,
+                            item,
+                        )
+                        .await;
+                        last_agent_message = None;
+                        continue;
+                    }
+                    if let Some(prompt) =
+                        crate::rencrow_execution_guard::completion_recovery_prompt(
+                            &sess,
+                            &turn_context,
+                            &turn_diff_tracker,
+                            &mut completion_recovery_attempts,
+                        )
+                        .await
+                    {
+                        sess.send_event(
+                            &turn_context,
+                            EventMsg::Warning(WarningEvent {
+                                message: prompt.clone(),
+                            }),
+                        )
+                        .await;
+                        let item = ResponseItem::Message {
+                            id: None,
+                            role: "developer".to_string(),
+                            content: vec![ContentItem::InputText { text: prompt }],
+                            phase: None,
+                            internal_chat_message_metadata_passthrough: None,
+                        };
+                        sess.record_response_item_and_emit_turn_item(
+                            &turn_context,
+                            &step_context.settings.model_info,
+                            item,
+                        )
+                        .await;
+                        last_agent_message = None;
+                        continue;
+                    }
+                    // An unmet host-observed executor contract is an error, never completion.
+                    crate::rencrow_execution_guard::check_completion(
+                        &sess,
+                        &turn_context,
+                        &turn_diff_tracker,
+                    )
+                    .await?;
                     let stop_outcome = run_turn_stop_hooks(
                         &sess,
                         &step_context,
@@ -807,6 +1243,14 @@ pub(crate) async fn run_turn(
                 sess.track_turn_codex_error(turn_context.as_ref(), &e);
                 let event = EventMsg::Error(e.to_error_event(/*message_prefix*/ None));
                 sess.send_event(&turn_context, event).await;
+                let model_info = turn_context.capture_current_model_info();
+                if let Some(result) = sess
+                    .emit_common_harness_terminal_result(&turn_context, model_info.as_ref())
+                    .await
+                    .map_err(CodexErr::Fatal)?
+                {
+                    last_agent_message = Some(result);
+                }
                 // let the user continue the conversation
                 break;
             }
@@ -1272,12 +1716,34 @@ async fn track_turn_resolved_config_analytics(
 }
 
 #[instrument(level = "trace", skip_all)]
-async fn run_pre_sampling_compact(
+pub(crate) async fn run_pre_sampling_compact(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     client_session: &mut ModelClientSession,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<()> {
+    if let Some((_, common)) = sess
+        .common_harness_turn_state(turn_context)
+        .await
+        .map_err(CodexErr::Fatal)?
+    {
+        if super::common_harness_completion::common_harness_stop_reason(&common).is_some() {
+            return Ok(());
+        }
+        if let Err(reason) = sess.common_harness_inference_deadline(turn_context).await {
+            // Preserve pending user input: run_turn records it after this seam, then
+            // the ordinary inference gate observes the durable stopped state.
+            if let Some((_, stopped)) = sess
+                .common_harness_turn_state(turn_context)
+                .await
+                .map_err(CodexErr::Fatal)?
+                && super::common_harness_completion::common_harness_stop_reason(&stopped).is_some()
+            {
+                return Ok(());
+            }
+            return Err(CodexErr::Fatal(reason));
+        }
+    }
     maybe_run_previous_model_inline_compact(sess, turn_context, client_session, cancellation_token)
         .await?;
     let token_status =
@@ -1597,102 +2063,130 @@ async fn run_sampling_request(
     cancellation_token: CancellationToken,
 ) -> CodexResult<(SamplingRequestResult, Vec<ResponseItem>)> {
     let turn_context = Arc::clone(&step_context.turn);
-    let base_instructions = sess.get_prompt_base_instructions().await;
+    sess.observe_child_timing(&turn_context.sub_id, SamplingTimingEvent::SeriesStarted)
+        .await;
+    let result: CodexResult<(SamplingRequestResult, Vec<ResponseItem>)> = async {
+        let base_instructions = sess.get_prompt_base_instructions().await;
 
-    let tool_runtime = ToolCallRuntime::new(
-        Arc::clone(&sess),
-        Arc::clone(&step_context),
-        Arc::clone(&turn_diff_tracker),
-    );
-    let _code_mode_worker = sess.services.code_mode_service.start_turn_worker(
-        &sess,
-        Arc::clone(&step_context),
-        Arc::clone(&turn_diff_tracker),
-    );
-    let max_retries = turn_context.provider.info().stream_max_retries();
-    let mut retry_state = ResponsesStreamRetryState::default();
-    let mut initial_input = Some(input);
-    let mut original_input = None;
-    let mut executed_tool_calls_by_output = HashMap::new();
-    loop {
-        // Running code-mode cells can request review while this response is in flight.
-        // Keep the latest received ID until response.created replaces it.
-        let prompt_input = if let Some(input) = initial_input.take() {
-            input
-        } else {
-            sess.clone_history()
-                .await
-                .for_prompt(&step_context.settings.model_info.input_modalities)
-        };
-        let mut prompt_input = prompt_input;
-        sess.services
-            .executed_tool_calls
-            .attach_to_prompt(&mut prompt_input, &mut executed_tool_calls_by_output);
-        let prompt = build_prompt(
-            prompt_input,
-            step_context.as_ref(),
-            base_instructions.clone(),
-        );
-        let responses_metadata = sess
-            .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
-            .await;
-        if crate::guardian::is_basic_session_source(&turn_context.session_source) {
-            crate::guardian::check_guardian_prompt_budget(
-                &sess,
-                &prompt,
-                &turn_context.config,
-                &step_context.settings.model_info,
-                &responses_metadata,
-            )?;
-        }
-        let err = match try_run_sampling_request(
-            tool_runtime.clone(),
+        let tool_runtime = ToolCallRuntime::new(
             Arc::clone(&sess),
             Arc::clone(&step_context),
-            Arc::clone(&turn_store),
-            client_session,
-            &responses_metadata,
             Arc::clone(&turn_diff_tracker),
-            &prompt,
-            cancellation_token.child_token(),
-        )
-        .await
-        {
-            Ok(output) => {
-                return Ok((output, original_input.unwrap_or(prompt.input)));
-            }
-            Err(err) => match err.details() {
-                CodexErrorDetails::ContextWindowExceeded => {
-                    sess.set_total_tokens_full(&turn_context).await;
-                    return Err(err);
-                }
-                CodexErrorDetails::UsageLimitReached(e) => {
-                    let rate_limits = e.rate_limits.clone();
-                    if let Some(rate_limits) = rate_limits {
-                        sess.update_rate_limits(&turn_context, *rate_limits).await;
-                    }
-                    return Err(err);
-                }
-                _ => err,
-            },
-        };
-
-        if original_input.is_none() {
-            original_input = Some(prompt.input);
-        }
-
-        handle_response_stream_error(
-            &mut retry_state,
-            max_retries,
-            err,
-            client_session,
+        );
+        let _code_mode_worker = sess.services.code_mode_service.start_turn_worker(
             &sess,
-            &turn_context,
-            ResponsesStreamRequest::Sampling,
-        )
-        .await?;
-        turn_context.turn_timing_state.record_sampling_retry();
+            Arc::clone(&step_context),
+            Arc::clone(&turn_diff_tracker),
+        );
+        let max_retries = turn_context.provider.info().stream_max_retries();
+        let mut retry_state = ResponsesStreamRetryState::default();
+        let mut initial_input = Some(input);
+        let mut original_input = None;
+        let mut executed_tool_calls_by_output = HashMap::new();
+        loop {
+            // Running code-mode cells can request review while this response is in flight.
+            // Keep the latest received ID until response.created replaces it.
+            let prompt_input = if let Some(input) = initial_input.take() {
+                input
+            } else {
+                sess.clone_history()
+                    .await
+                    .for_prompt(&step_context.settings.model_info.input_modalities)
+            };
+            let mut prompt_input = prompt_input;
+            sess.common_harness_inference_deadline(&turn_context)
+                .await
+                .map_err(CodexErr::Fatal)?;
+            sess.append_common_harness_prompt_context(&turn_context, &mut prompt_input)
+                .await
+                .map_err(CodexErr::Fatal)?;
+            sess.services
+                .executed_tool_calls
+                .attach_to_prompt(&mut prompt_input, &mut executed_tool_calls_by_output);
+            let prompt = build_prompt(
+                prompt_input,
+                step_context.as_ref(),
+                base_instructions.clone(),
+            );
+            let responses_metadata = sess
+                .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
+                .await;
+            if crate::guardian::is_basic_session_source(&turn_context.session_source) {
+                crate::guardian::check_guardian_prompt_budget(
+                    &sess,
+                    &prompt,
+                    &turn_context.config,
+                    &step_context.settings.model_info,
+                    &responses_metadata,
+                )?;
+            }
+            let request_outcome = try_run_sampling_request(
+                tool_runtime.clone(),
+                Arc::clone(&sess),
+                Arc::clone(&step_context),
+                Arc::clone(&turn_store),
+                client_session,
+                &responses_metadata,
+                Arc::clone(&turn_diff_tracker),
+                &prompt,
+                cancellation_token.child_token(),
+            )
+            .await;
+            sess.observe_child_timing(&turn_context.sub_id, SamplingTimingEvent::RequestFinished)
+                .await;
+            let err = match request_outcome {
+                Ok(output) => {
+                    return Ok((output, original_input.unwrap_or(prompt.input)));
+                }
+                Err(err) => match err.details() {
+                    CodexErrorDetails::Fatal(reason) => {
+                        if reason == super::common_harness_deadline::WORK_WINDOW_EXPIRED {
+                            // try_run_sampling_request has drained started tools. Persist
+                            // expiry now, without cancelling their dispatch futures.
+                            sess.common_harness_inference_deadline(&turn_context)
+                                .await
+                                .map_err(CodexErr::Fatal)?;
+                        }
+                        return Err(err);
+                    }
+                    CodexErrorDetails::ContextWindowExceeded => {
+                        sess.set_total_tokens_full(&turn_context).await;
+                        return Err(err);
+                    }
+                    CodexErrorDetails::UsageLimitReached(e) => {
+                        let rate_limits = e.rate_limits.clone();
+                        if let Some(rate_limits) = rate_limits {
+                            sess.update_rate_limits(&turn_context, *rate_limits).await;
+                        }
+                        return Err(err);
+                    }
+                    _ => err,
+                },
+            };
+
+            if original_input.is_none() {
+                original_input = Some(prompt.input);
+            }
+
+            handle_response_stream_error(
+                &mut retry_state,
+                max_retries,
+                err,
+                client_session,
+                &sess,
+                &turn_context,
+                ResponsesStreamRequest::Sampling,
+            )
+            .await?;
+            turn_context.turn_timing_state.record_sampling_retry();
+            sess.observe_child_timing(&turn_context.sub_id, SamplingTimingEvent::RetryDecided)
+                .await;
+        }
     }
+    .await;
+    sess.observe_child_timing(&turn_context.sub_id, SamplingTimingEvent::SeriesFinished)
+        .await;
+    result
 }
 
 pub(crate) struct PreparedToolRecommendations {
@@ -1757,6 +2251,38 @@ pub(crate) async fn built_tools(
     step_store: &ExtensionData,
     prepared_recommendations: PreparedToolRecommendations,
 ) -> CodexResult<Arc<ToolRouter>> {
+    let common_harness_tool_profile = if let Some((root_task_id, common)) =
+        sess.common_harness_tool_state_for_turn(turn_context).await
+    {
+        let scope_matches = sess
+            .active_task_scope()
+            .await
+            .is_some_and(|scope| scope.root_task_id == root_task_id);
+        let task_is_nonterminal = !matches!(
+            common.run_state.status,
+            codex_history::task_context::TaskRunStatusV1::Completed
+                | codex_history::task_context::TaskRunStatusV1::Cancelled
+                | codex_history::task_context::TaskRunStatusV1::Exhausted
+        );
+        if !scope_matches || !task_is_nonterminal {
+            if !sess.is_read_only_review_actor_for_turn(turn_context).await
+                && sess
+                    .reserved_common_harness_execution_for_turn(turn_context)
+                    .await
+                    .is_some()
+            {
+                crate::tools::registry::CommonHarnessToolProfile::ReservedBegin
+            } else {
+                crate::tools::registry::CommonHarnessToolProfile::StatusOnly
+            }
+        } else if sess.is_read_only_review_actor_for_turn(turn_context).await {
+            crate::tools::registry::CommonHarnessToolProfile::ReviewReadOnly
+        } else {
+            crate::tools::registry::CommonHarnessToolProfile::Root
+        }
+    } else {
+        crate::tools::registry::CommonHarnessToolProfile::Legacy
+    };
     let all_mcp_tools = mcp.tools();
     let connector_snapshot = mcp.config().connector_snapshot.clone();
 
@@ -1826,6 +2352,7 @@ pub(crate) async fn built_tools(
         apps_enabled,
         step_store,
         tool_suggest_candidates.as_ref(),
+        Some(common_harness_tool_profile),
     )?))
 }
 
@@ -2421,6 +2948,14 @@ async fn drain_in_flight(
                 .await;
             }
             Err(err) => {
+                if matches!(
+                    err.details(),
+                    CodexErrorDetails::Fatal(message)
+                        if message.starts_with("RENCROW_READ_BUDGET_EXCEEDED: repeated host refusals stopped the turn;")
+                            || message.starts_with("RENCROW_PATCH_RETRY_EXCEEDED:")
+                ) {
+                    return Err(err);
+                }
                 error_or_panic(format!("in-flight tool future failed during drain: {err}"));
             }
         }
@@ -2487,7 +3022,33 @@ async fn try_run_sampling_request(
         .features
         .enabled(Feature::ConcurrentReasoningSummaries)
         && turn_context.provider.info().is_openai();
-    let mut stream = client_session
+    let idle_timeout_ms = i64::try_from(
+        turn_context
+            .provider
+            .info()
+            .stream_idle_timeout()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    sess.observe_child_timing(
+        &turn_context.sub_id,
+        SamplingTimingEvent::RequestStarted {
+            stream_idle_timeout_ms: idle_timeout_ms,
+        },
+    )
+    .await;
+    let work_deadline = sess
+        .common_harness_inference_deadline(&turn_context)
+        .await
+        .map_err(CodexErr::Fatal)?;
+    let inference_trace = match sess
+        .common_harness_inference_receipt_context(turn_context.as_ref(), &step_context.settings)
+        .await
+    {
+        Some(context) => inference_trace.with_model_settings_receipt_context(&context),
+        None => inference_trace,
+    };
+    let stream_request = client_session
         .stream(
             prompt,
             &step_context.settings.model_info,
@@ -2503,9 +3064,13 @@ async fn try_run_sampling_request(
             &inference_trace,
         )
         .instrument(trace_span!("stream_request"))
-        .or_cancel(&cancellation_token)
-        .await??;
+        .or_cancel(&cancellation_token);
+    let mut stream =
+        super::common_harness_deadline::within_work_window(work_deadline, stream_request)
+            .await
+            .map_err(CodexErr::Fatal)???;
     let mut in_flight: FuturesOrdered<InFlightFuture<'static>> = FuturesOrdered::new();
+    let mut deferred_output_items = Vec::new();
     let mut needs_follow_up = false;
     let mut last_agent_message: Option<String> = None;
     let mut active_item: Option<TurnItem> = None;
@@ -2534,7 +3099,7 @@ async fn try_run_sampling_request(
         !sess.services.extensions.turn_item_contributors().is_empty();
     let mut active_item_is_streaming_to_client = false;
     let receiving_span = trace_span!("receiving_stream");
-    let outcome: CodexResult<SamplingRequestResult> = loop {
+    let outcome: CodexResult<SamplingRequestResult> = 'sampling: loop {
         let handle_responses = trace_span!(
             parent: &receiving_span,
             "handle_responses",
@@ -2550,12 +3115,18 @@ async fn try_run_sampling_request(
             codex.usage.total_tokens = field::Empty,
         );
 
-        let event = match stream
+        let next_event = stream
             .next()
             .instrument(trace_span!(parent: &handle_responses, "receiving"))
-            .or_cancel(&cancellation_token)
-            .await
-        {
+            .or_cancel(&cancellation_token);
+        let event =
+            match super::common_harness_deadline::within_work_window(work_deadline, next_event)
+                .await
+            {
+                Ok(event) => event,
+                Err(reason) => break Err(CodexErr::Fatal(reason)),
+            };
+        let event = match event {
             Ok(event) => event,
             Err(codex_async_utils::CancelErr::Cancelled) => {
                 break Err(CodexErr::TurnAborted);
@@ -2576,6 +3147,9 @@ async fn try_run_sampling_request(
             .session_telemetry
             .record_responses(&handle_responses, &event);
         record_turn_ttft_metric(&turn_context, &event).await;
+        // Observe real model data even when capped output remains passive until terminal success.
+        sess.observe_child_model_output(&turn_context.sub_id, &event)
+            .await;
 
         match event {
             ResponseEvent::Created { response_id } => {
@@ -2628,29 +3202,6 @@ async fn try_run_sampling_request(
                     )
                     .await;
                 }
-                if let Some(state) = plan_mode_state.as_mut()
-                    && handle_assistant_item_done_in_plan_mode(
-                        &sess,
-                        &step_context,
-                        turn_store.as_ref(),
-                        &item,
-                        state,
-                        previously_streamed_item.as_ref(),
-                        &mut last_agent_message,
-                    )
-                    .await
-                {
-                    continue;
-                }
-
-                let mut ctx = HandleOutputCtx {
-                    sess: sess.clone(),
-                    step_context: Arc::clone(&step_context),
-                    turn_store: Arc::clone(&turn_store),
-                    tool_runtime: tool_runtime.clone(),
-                    cancellation_token: cancellation_token.child_token(),
-                };
-
                 let preempt_for_mailbox_mail = match &item {
                     ResponseItem::Message { role, phase, .. } => {
                         role == "assistant" && matches!(phase, Some(MessagePhase::Commentary))
@@ -2674,6 +3225,35 @@ async fn try_run_sampling_request(
                     | ResponseItem::Other => false,
                 };
 
+                if step_context.settings.model_info.max_output_tokens.is_some() {
+                    deferred_output_items.push((item, previously_streamed_item));
+                    continue;
+                }
+
+                if let Some(state) = plan_mode_state.as_mut()
+                    && handle_assistant_item_done_in_plan_mode(
+                        &sess,
+                        &step_context,
+                        turn_store.as_ref(),
+                        &item,
+                        state,
+                        previously_streamed_item.as_ref(),
+                        &mut last_agent_message,
+                    )
+                    .await
+                {
+                    continue;
+                }
+
+                let mut ctx = HandleOutputCtx {
+                    sess: sess.clone(),
+                    step_context: Arc::clone(&step_context),
+                    turn_store: Arc::clone(&turn_store),
+                    tool_runtime: tool_runtime.clone(),
+                    cancellation_token: cancellation_token.child_token(),
+                    response_terminal_state: ResponseTerminalState::Pending,
+                };
+
                 let output_result =
                     match handle_output_item_done(&mut ctx, item, previously_streamed_item)
                         .instrument(handle_responses)
@@ -2684,6 +3264,9 @@ async fn try_run_sampling_request(
                     };
                 if let Some(tool_future) = output_result.tool_future {
                     in_flight.push_back(tool_future);
+                }
+                if let Some(tool_call) = output_result.deferred_tool_call {
+                    deferred_output_items.push((tool_call, None));
                 }
                 if let Some(agent_message) = output_result.last_agent_message {
                     last_agent_message = Some(agent_message);
@@ -2836,6 +3419,54 @@ async fn try_run_sampling_request(
                 usage_metadata,
                 end_turn,
             } => {
+                flush_assistant_text_segments_all(
+                    &sess,
+                    &turn_context,
+                    plan_mode_state.as_mut(),
+                    &mut assistant_message_stream_parsers,
+                )
+                .await;
+                for (item, previously_streamed_item) in std::mem::take(&mut deferred_output_items) {
+                    if let Some(state) = plan_mode_state.as_mut()
+                        && handle_assistant_item_done_in_plan_mode(
+                            &sess,
+                            &step_context,
+                            turn_store.as_ref(),
+                            &item,
+                            state,
+                            previously_streamed_item.as_ref(),
+                            &mut last_agent_message,
+                        )
+                        .await
+                    {
+                        continue;
+                    }
+
+                    let mut ctx = HandleOutputCtx {
+                        sess: Arc::clone(&sess),
+                        step_context: Arc::clone(&step_context),
+                        turn_store: Arc::clone(&turn_store),
+                        tool_runtime: tool_runtime.clone(),
+                        cancellation_token: cancellation_token.child_token(),
+                        response_terminal_state: ResponseTerminalState::Confirmed,
+                    };
+                    let output_result =
+                        match handle_output_item_done(&mut ctx, item, previously_streamed_item)
+                            .instrument(handle_responses.clone())
+                            .await
+                        {
+                            Ok(output_result) => output_result,
+                            Err(err) => break 'sampling Err(err),
+                        };
+                    debug_assert!(output_result.deferred_tool_call.is_none());
+                    if let Some(tool_future) = output_result.tool_future {
+                        in_flight.push_back(tool_future);
+                    }
+                    if let Some(agent_message) = output_result.last_agent_message {
+                        last_agent_message = Some(agent_message);
+                    }
+                    needs_follow_up |= output_result.needs_follow_up;
+                }
                 sess.services
                     .analytics_events_client
                     .track_code_mode_tool_call(
@@ -2846,13 +3477,6 @@ async fn try_run_sampling_request(
                             tool_call_ids: std::mem::take(&mut analytics_tool_call_ids),
                         },
                     );
-                flush_assistant_text_segments_all(
-                    &sess,
-                    &turn_context,
-                    plan_mode_state.as_mut(),
-                    &mut assistant_message_stream_parsers,
-                )
-                .await;
                 sess.record_observed_response_completed(
                     &turn_context,
                     &response_id,
@@ -3031,6 +3655,30 @@ async fn try_run_sampling_request(
     };
     drop(sampling_timing_guard);
 
+    let incomplete_response = outcome
+        .as_ref()
+        .err()
+        .and_then(|error| match error.details() {
+            CodexErrorDetails::IncompleteResponse {
+                response_id,
+                token_usage,
+                ..
+            } => Some((response_id.clone(), token_usage.clone())),
+            _ => None,
+        });
+    if let Some((response_id, token_usage)) = incomplete_response {
+        if let Some(response_id) = response_id {
+            turn_context
+                .extension_data
+                .insert(codex_api::ResponseId(response_id));
+        }
+        if let Some(token_usage) = token_usage {
+            sess.record_token_usage_info(&turn_context, &step_context.settings, Some(&token_usage))
+                .await?;
+            should_emit_token_count = true;
+        }
+    }
+
     flush_assistant_text_segments_all(
         &sess,
         &turn_context,
@@ -3058,6 +3706,11 @@ async fn try_run_sampling_request(
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
+
+    // Tool outputs are now in history. Commit a prepared task boundary before any follow-up
+    // model request can see the pre-boundary context.
+    sess.commit_prepared_task_boundary(&turn_context, &cancellation_token)
+        .await?;
 
     if should_emit_turn_diff {
         let unified_diff = {

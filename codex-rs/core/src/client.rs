@@ -25,6 +25,8 @@
 //! WebSocket prewarm is treated as the first websocket connection attempt for a turn. If it
 //! fails, normal stream retry/fallback logic handles recovery on the same turn.
 
+// Modified by RenCrow Switch Core, 2026-11-16.
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -73,7 +75,7 @@ use codex_login::RefreshTokenError;
 use codex_login::UnauthorizedRecovery;
 use codex_login::default_client::ClientRedirectPolicy;
 use codex_login::default_client::add_originator_header;
-use codex_login::default_client::create_client_for_route;
+use codex_login::default_client::create_client_for_route_async;
 use codex_otel::SessionTelemetry;
 use codex_otel::WEBSOCKET_CONTINUATION_COUNT_METRIC;
 use codex_otel::current_span_w3c_trace_context;
@@ -197,6 +199,7 @@ fn session_telemetry_for_request(
 #[derive(Debug)]
 struct ModelClientState {
     thread_id: ThreadId,
+    child_monitor_enabled: AtomicBool,
     provider: SharedModelProvider,
     workspace_routing: WorkspaceRoutingContext,
     auth_env_telemetry: AuthEnvTelemetry,
@@ -334,6 +337,7 @@ fn responses_request_properties_match(
 ) -> bool {
     let ResponsesApiRequest {
         model: previous_model,
+        max_output_tokens: previous_max_output_tokens,
         instructions: previous_instructions,
         input: _,
         tools: previous_tools,
@@ -352,6 +356,7 @@ fn responses_request_properties_match(
     } = previous;
     let ResponsesApiRequest {
         model: current_model,
+        max_output_tokens: current_max_output_tokens,
         instructions: current_instructions,
         input: _,
         tools: current_tools,
@@ -370,6 +375,7 @@ fn responses_request_properties_match(
     } = current;
 
     previous_model == current_model
+        && previous_max_output_tokens == current_max_output_tokens
         && previous_instructions == current_instructions
         && previous_tools == current_tools
         && previous_tool_choice == current_tool_choice
@@ -518,6 +524,7 @@ impl ModelClient {
         Self {
             state: Arc::new(ModelClientState {
                 thread_id,
+                child_monitor_enabled: AtomicBool::new(false),
                 provider: model_provider,
                 workspace_routing,
                 auth_env_telemetry,
@@ -549,6 +556,33 @@ impl ModelClient {
         self.state.reasoning_effort_override_enabled
             && self.state.provider.info().is_openai()
             && model_info.supports_reasoning_effort_updates
+    }
+
+    pub(crate) fn enable_child_monitoring(&self) {
+        self.state
+            .child_monitor_enabled
+            .store(true, Ordering::Relaxed);
+    }
+
+    fn request_monitor(
+        &self,
+        metadata: &CodexResponsesMetadata,
+        model: &str,
+    ) -> Option<child_monitor::RequestMonitor> {
+        self.state
+            .child_monitor_enabled
+            .load(Ordering::Relaxed)
+            .then(|| {
+                child_monitor::RequestMonitor::new(
+                    self.state.thread_id,
+                    metadata.parent_thread_id,
+                    metadata.turn_id.as_deref(),
+                    metadata.parent_turn_id.as_deref(),
+                    metadata.root_turn_id.as_deref(),
+                    model,
+                    &self.state.provider.info().name,
+                )
+            })
     }
 
     pub(crate) fn with_restored_history(mut self, restored_history: bool) -> Self {
@@ -682,11 +716,13 @@ impl ModelClient {
             client_setup.api_auth.as_ref(),
         ));
         let api_provider = api_provider_override.unwrap_or(client_setup.api_provider);
-        let transport = self.build_api_transport(
-            &api_provider,
-            REALTIME_CALLS_ENDPOINT,
-            client_setup.redirect_policy,
-        )?;
+        let transport = self
+            .build_api_transport(
+                &api_provider,
+                REALTIME_CALLS_ENDPOINT,
+                client_setup.redirect_policy,
+            )
+            .await?;
         let response = ApiRealtimeCallClient::new(transport, api_provider, client_setup.api_auth)
             .create_with_session_and_headers(sdp, session_config, extra_headers)
             .await
@@ -734,11 +770,13 @@ impl ModelClient {
         let client_setup = self
             .current_client_setup(ClientRouting::ConfiguredProvider)
             .await?;
-        let transport = self.build_api_transport(
-            &client_setup.api_provider,
-            MEMORIES_SUMMARIZE_ENDPOINT,
-            client_setup.redirect_policy,
-        )?;
+        let transport = self
+            .build_api_transport(
+                &client_setup.api_provider,
+                MEMORIES_SUMMARIZE_ENDPOINT,
+                client_setup.redirect_policy,
+            )
+            .await?;
         let request_telemetry = Self::build_request_telemetry(
             session_telemetry,
             AuthRequestTelemetryContext::new(
@@ -984,6 +1022,7 @@ impl ModelClient {
         let client_metadata = responses_metadata.client_metadata(include_internal);
         let request = ResponsesApiRequest {
             model: model_info.slug.clone(),
+            max_output_tokens: model_info.max_output_tokens,
             instructions,
             input,
             tools,
@@ -1031,6 +1070,7 @@ impl ModelClient {
     ///
     /// This centralizes setup used by both prewarm and normal request paths so they stay in
     /// lockstep when auth/provider resolution changes.
+    #[instrument(name = "model_client.current_client_setup", level = "info", skip_all)]
     async fn current_client_setup(&self, routing: ClientRouting) -> Result<CurrentClientSetup> {
         // Capture before resolving credentials so an account switch during setup cannot label
         // an old connection with the new owner's revision.
@@ -1170,7 +1210,8 @@ impl ModelClient {
         HeaderValue::from_str(&routing_hint).ok()
     }
 
-    fn build_api_transport(
+    #[instrument(name = "model_client.build_api_transport", level = "info", skip_all)]
+    async fn build_api_transport(
         &self,
         api_provider: &ApiProvider,
         endpoint: &str,
@@ -1184,13 +1225,13 @@ impl ModelClient {
         } else {
             redirect_policy
         };
-        let client = create_client_for_route(
-            &self.http_client_factory,
-            &api_provider.url_for_path(endpoint),
+        let client = create_client_for_route_async(
+            self.http_client_factory.clone(),
+            api_provider.url_for_path(endpoint),
             ClientRouteClass::Api,
             redirect_policy,
         )
-        .map_err(std::io::Error::from)?;
+        .await?;
         Ok(ReqwestTransport::from_http_client(client))
     }
 
@@ -1343,6 +1384,11 @@ impl ModelClientSession {
     ///
     /// Keeping option construction in one place ensures request-scoped headers are consistent
     /// regardless of transport choice.
+    #[instrument(
+        name = "model_client.build_responses_options",
+        level = "info",
+        skip_all
+    )]
     async fn build_responses_options(
         &self,
         responses_metadata: &CodexResponsesMetadata,
@@ -1633,11 +1679,14 @@ impl ModelClientSession {
                 .client
                 .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
             tracing::Span::current().record("api.path", "/responses");
-            let transport = self.client.build_api_transport(
-                &client_setup.api_provider,
-                "/responses",
-                client_setup.redirect_policy,
-            )?;
+            let transport = self
+                .client
+                .build_api_transport(
+                    &client_setup.api_provider,
+                    "/responses",
+                    client_setup.redirect_policy,
+                )
+                .await?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -1706,12 +1755,20 @@ impl ModelClientSession {
             let inference_trace_attempt = inference_trace.start_attempt();
             inference_trace_attempt.add_request_headers(&mut options.extra_headers);
             inference_trace_attempt.record_started(&request);
+            record_common_harness_model_settings_receipt(
+                inference_trace,
+                &inference_trace_attempt,
+                &request,
+            );
             let client = ApiResponsesClient::new(
                 transport,
                 client_setup.api_provider,
                 client_setup.api_auth,
             )
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+            let mut request_monitor = self
+                .client
+                .request_monitor(responses_metadata, &model_info.slug);
             let stream_result = client.stream_request(request, options).await;
 
             match stream_result {
@@ -1721,6 +1778,7 @@ impl ModelClientSession {
                         request_session_telemetry,
                         inference_trace_attempt,
                         Arc::clone(&self.client.state.provider),
+                        request_monitor,
                     );
                     return Ok(stream);
                 }
@@ -1733,6 +1791,13 @@ impl ModelClientSession {
                 {
                     let response_debug_context =
                         extract_response_debug_context(&unauthorized_transport);
+                    if let Some(monitor) = request_monitor.as_mut() {
+                        monitor.headers(
+                            response_debug_context.request_id.as_deref(),
+                            /*verified_model*/ None,
+                        );
+                        monitor.failed("authentication recovery required");
+                    }
                     inference_trace_attempt.record_failed(
                         &unauthorized_transport,
                         response_debug_context.request_id.as_deref(),
@@ -1755,6 +1820,13 @@ impl ModelClientSession {
                 Err(err) => {
                     let response_debug_context =
                         extract_response_debug_context_from_api_error(&err);
+                    if let Some(monitor) = request_monitor.as_mut() {
+                        monitor.headers(
+                            response_debug_context.request_id.as_deref(),
+                            /*verified_model*/ None,
+                        );
+                        monitor.api_failed(&err);
+                    }
                     let err = self.client.state.provider.map_api_error(err);
                     inference_trace_attempt.record_failed(
                         &err,
@@ -1804,6 +1876,12 @@ impl ModelClientSession {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
+            let mut request_monitor = if warmup {
+                None
+            } else {
+                self.client
+                    .request_monitor(responses_metadata, &model_info.slug)
+            };
             let client_setup = self
                 .client
                 .current_client_setup(ClientRouting::Workspace)
@@ -1872,11 +1950,17 @@ impl ModelClientSession {
                 Err(ApiError::Transport(TransportError::Http { status, .. }))
                     if status == StatusCode::UPGRADE_REQUIRED =>
                 {
+                    if let Some(monitor) = request_monitor.as_mut() {
+                        monitor.cancelled("websocket upgrade unavailable; falling back to HTTP");
+                    }
                     return Ok(WebsocketStreamOutcome::FallbackToHttp);
                 }
                 Err(ApiError::Transport(unauthorized_transport))
                     if provider.is_recoverable_auth_error(&unauthorized_transport) =>
                 {
+                    if let Some(monitor) = request_monitor.as_mut() {
+                        monitor.failed("authentication recovery required");
+                    }
                     pending_retry = PendingUnauthorizedRetry::from_recovery(
                         handle_unauthorized(
                             unauthorized_transport,
@@ -1891,7 +1975,15 @@ impl ModelClientSession {
                     );
                     continue;
                 }
-                Err(err) => return Err(provider.map_api_error(err)),
+                Err(err) => {
+                    let context = extract_response_debug_context_from_api_error(&err);
+                    if let Some(monitor) = request_monitor.as_mut() {
+                        monitor
+                            .headers(context.request_id.as_deref(), /*verified_model*/ None);
+                        monitor.api_failed(&err);
+                    }
+                    return Err(provider.map_api_error(err));
+                }
             }
 
             // Measure the complete logical request, not only the websocket delta.
@@ -1981,6 +2073,11 @@ impl ModelClientSession {
             if !previous_response_id_from_untraced_warmup {
                 inference_trace_attempt.record_started(&ws_request);
             }
+            record_common_harness_model_settings_receipt(
+                inference_trace,
+                &inference_trace_attempt,
+                &request,
+            );
 
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
@@ -2013,6 +2110,13 @@ impl ModelClientSession {
             self.websocket_session.last_response_from_untraced_warmup = warmup;
             let stream_result = stream_result.map_err(|err| {
                 let response_debug_context = extract_response_debug_context_from_api_error(&err);
+                if let Some(monitor) = request_monitor.as_mut() {
+                    monitor.headers(
+                        response_debug_context.request_id.as_deref(),
+                        /*verified_model*/ None,
+                    );
+                    monitor.api_failed(&err);
+                }
                 let err = self.client.state.provider.map_api_error(err);
                 inference_trace_attempt.record_failed(
                     &err,
@@ -2026,6 +2130,7 @@ impl ModelClientSession {
                 request_session_telemetry,
                 inference_trace_attempt,
                 Arc::clone(&self.client.state.provider),
+                request_monitor,
             );
             self.websocket_session.last_response_rx = Some(last_request_rx);
             return Ok(WebsocketStreamOutcome::Stream(stream));
@@ -2251,6 +2356,31 @@ fn add_responses_lite_header(headers: &mut ApiHeaderMap, use_responses_lite: boo
     }
 }
 
+mod child_monitor;
+
+fn record_common_harness_model_settings_receipt(
+    inference_trace: &InferenceTraceContext,
+    attempt: &InferenceTraceAttempt,
+    request: &ResponsesApiRequest,
+) {
+    let Some(context) = inference_trace.model_settings_receipt_context() else {
+        return;
+    };
+    // This JSON was serialized from the host-owned trace context immediately
+    // before the request. It is observational only and never authorizes input.
+    let Ok(context) = serde_json::from_value::<
+        crate::session::model_settings_receipt::CommonHarnessInferenceReceiptContext,
+    >(context) else {
+        return;
+    };
+    let Ok(receipt) =
+        crate::session::model_settings_receipt::build_model_settings_receipt(&context, request)
+    else {
+        return;
+    };
+    attempt.record_model_settings_receipt(&receipt);
+}
+
 const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 1600;
 const STREAM_DROPPED_REASON: &str = "response stream dropped before provider terminal event";
 
@@ -2259,14 +2389,24 @@ fn map_response_stream(
     session_telemetry: SessionTelemetry,
     inference_trace_attempt: InferenceTraceAttempt,
     provider: SharedModelProvider,
+    mut request_monitor: Option<child_monitor::RequestMonitor>,
 ) -> (ResponseStream, oneshot::Receiver<LastResponse>) {
     let codex_api::ResponseStream {
         rx_event,
         upstream_request_id,
+        rencrow_verified_model,
     } = api_stream;
+    inference_trace_attempt.record_verified_backend_model(rencrow_verified_model.as_deref());
+    if let Some(monitor) = request_monitor.as_mut() {
+        monitor.headers(
+            upstream_request_id.as_deref(),
+            rencrow_verified_model.as_deref(),
+        );
+    }
     let api_stream = codex_api::ResponseStream {
         rx_event,
         upstream_request_id: None,
+        rencrow_verified_model: None,
     };
     map_response_events(
         upstream_request_id,
@@ -2274,6 +2414,7 @@ fn map_response_stream(
         session_telemetry,
         inference_trace_attempt,
         provider,
+        request_monitor,
     )
 }
 
@@ -2283,6 +2424,7 @@ fn map_response_events<S>(
     session_telemetry: SessionTelemetry,
     inference_trace_attempt: InferenceTraceAttempt,
     provider: SharedModelProvider,
+    mut request_monitor: Option<child_monitor::RequestMonitor>,
 ) -> (ResponseStream, oneshot::Receiver<LastResponse>)
 where
     S: futures::Stream<Item = std::result::Result<ResponseEvent, ApiError>>
@@ -2309,6 +2451,9 @@ where
         loop {
             let event = tokio::select! {
                 _ = consumer_dropped.cancelled() => {
+                    if let Some(monitor) = request_monitor.as_mut() {
+                        monitor.cancelled(STREAM_DROPPED_REASON);
+                    }
                     inference_trace_attempt.record_cancelled(
                         STREAM_DROPPED_REASON,
                         upstream_request_id,
@@ -2344,6 +2489,9 @@ where
                     end_turn,
                 }) => {
                     feedback_tags!(last_model_response_id = &response_id);
+                    if let Some(monitor) = request_monitor.as_mut() {
+                        monitor.completed(&response_id, token_usage.as_ref(), end_turn);
+                    }
                     if let Some(usage) = &token_usage {
                         session_telemetry.sse_event_completed(usage, ttft_ms);
                     }
@@ -2373,6 +2521,11 @@ where
                     }
                 }
                 Ok(event) => {
+                    if let ResponseEvent::ServerModel(model) = &event
+                        && let Some(monitor) = request_monitor.as_mut()
+                    {
+                        monitor.server_model(model);
+                    }
                     if matches!(&event, ResponseEvent::OutputItemAdded(_)) && ttft_ms.is_none() {
                         ttft_ms = Some(
                             i64::try_from(request_start.elapsed().as_millis()).unwrap_or(i64::MAX),
@@ -2395,6 +2548,10 @@ where
                     if let Some(upstream_request_id) = upstream_request_id {
                         feedback_tags!(last_model_request_id = upstream_request_id);
                     }
+                    if let Some(monitor) = request_monitor.as_mut() {
+                        monitor.headers(upstream_request_id, /*verified_model*/ None);
+                        monitor.api_failed(&err);
+                    }
                     let mapped = provider.map_api_error(err);
                     inference_trace_attempt.record_failed(
                         &mapped,
@@ -2410,6 +2567,9 @@ where
                     }
                 }
             }
+        }
+        if let Some(monitor) = request_monitor.as_mut() {
+            monitor.eof();
         }
         inference_trace_attempt.record_failed(
             "stream closed before response.completed",

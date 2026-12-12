@@ -27,6 +27,8 @@ pub(crate) mod request_user_input_spec;
 mod send_message_to_user_async;
 pub(crate) mod shell_spec;
 mod sleep;
+pub(crate) mod task_context_boundary;
+pub(crate) mod task_context_boundary_spec;
 mod test_sync;
 pub(crate) mod test_sync_spec;
 mod tool_search;
@@ -35,6 +37,8 @@ pub(crate) mod unified_exec;
 mod view_image;
 pub(crate) mod view_image_spec;
 mod wait_for_environment;
+pub(crate) mod workspace_read;
+pub(crate) mod workspace_read_spec;
 
 use codex_file_system::FileSystemSandboxContext;
 use codex_sandboxing::policy_transforms::materialize_additional_permissions_with_context;

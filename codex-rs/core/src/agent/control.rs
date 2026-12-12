@@ -1,3 +1,4 @@
+// Modified by RenCrow Switch Core, 2026-11-16.
 use crate::TurnInputRequest;
 use crate::TurnInputSubmission;
 use crate::TurnStartOptions;
@@ -61,6 +62,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
+use std::time::Duration;
 use tokio::sync::watch;
 use tracing::warn;
 use uuid::Uuid;
@@ -72,9 +74,11 @@ mod budget;
 mod completion;
 mod delivery;
 mod execution;
+mod health;
 mod inspection;
 mod interrupt;
 mod legacy;
+pub(crate) mod monitor;
 mod residency;
 mod sender_context;
 mod service_tier;
@@ -84,6 +88,17 @@ mod user_authorization;
 
 const MAX_ENVIRONMENT_SUBAGENTS: usize = 8;
 const MAX_ENVIRONMENT_SUBAGENT_BYTES: usize = 1_024;
+
+/// The outcome preserves whether send_input is protocol-confirmed, rejected before submission,
+/// or has an unknown outcome.
+pub(crate) enum SendInputSubmissionOutcome {
+    /// The thread input API returned a submission outcome.
+    Protocol(TurnInputSubmission),
+    /// Core established that it rejected the request before applying it.
+    RejectedBeforeSubmission(CodexErr),
+    /// An error followed the submission attempt, so acceptance cannot be ruled out.
+    OutcomeUnknown(CodexErr),
+}
 
 /// Control-plane handle for multi-agent operations.
 /// `LocalAgentControl` is held by each session (via `SessionServices`). It provides capability to
@@ -187,27 +202,59 @@ impl LocalAgentControl {
         input: Vec<UserInput>,
         start_options: TurnStartOptions,
     ) -> CodexResult<String> {
-        let state = self.upgrade()?;
-        let thread = state.get_thread(agent_id).await?;
-        let result = match thread
-            .start_or_steer_turn(TurnInputRequest::user_input(input).on_start(start_options))
+        match self
+            .send_input_submission(agent_id, input, start_options)
             .await
         {
-            Ok(TurnInputSubmission::Started { turn_id }) => Ok(turn_id),
-            Ok(TurnInputSubmission::Steered { .. }) => {
+            SendInputSubmissionOutcome::Protocol(TurnInputSubmission::Started { turn_id }) => {
+                Ok(turn_id)
+            }
+            SendInputSubmissionOutcome::Protocol(TurnInputSubmission::Steered { .. }) => {
                 // MAv1 exposes an opaque `submission_id` to the model. The legacy
                 // `Op::UserInput` path returned a fresh ID for every steer, while the
                 // turn-input API returns the active turn ID. Keep the tool-visible ID
                 // unique without adding a submission receipt back to Core.
                 Ok(Uuid::now_v7().to_string())
             }
-            Ok(TurnInputSubmission::NotSubmitted { reason }) => Err(CodexErr::InvalidRequest(
-                format!("turn input was not submitted: {reason:?}"),
-            )),
-            Err(err) => Err(err),
+            SendInputSubmissionOutcome::Protocol(TurnInputSubmission::NotSubmitted { reason }) => {
+                Err(CodexErr::InvalidRequest(format!(
+                    "turn input was not submitted: {reason:?}"
+                )))
+            }
+            SendInputSubmissionOutcome::RejectedBeforeSubmission(error)
+            | SendInputSubmissionOutcome::OutcomeUnknown(error) => Err(error),
+        }
+    }
+
+    /// Retain the protocol distinction between an exact started turn and an opaque steer
+    /// submission for host workflows that must bind a new execution generation.
+    pub(crate) async fn send_input_submission(
+        &self,
+        agent_id: ThreadId,
+        input: Vec<UserInput>,
+        start_options: TurnStartOptions,
+    ) -> SendInputSubmissionOutcome {
+        let state = match self.upgrade() {
+            Ok(state) => state,
+            Err(error) => return SendInputSubmissionOutcome::RejectedBeforeSubmission(error),
         };
-        self.handle_thread_request_result(agent_id, &state, result)
+        let thread = match state.get_thread(agent_id).await {
+            Ok(thread) => thread,
+            Err(error) => return SendInputSubmissionOutcome::RejectedBeforeSubmission(error),
+        };
+        if let Err(error) = self.ensure_completion_review_input_allowed(&thread).await {
+            return SendInputSubmissionOutcome::RejectedBeforeSubmission(error);
+        }
+        let raw_result = thread
+            .start_or_steer_turn(TurnInputRequest::user_input(input).on_start(start_options))
+            .await;
+        match self
+            .handle_thread_request_result(agent_id, &state, raw_result)
             .await
+        {
+            Ok(submission) => SendInputSubmissionOutcome::Protocol(submission),
+            Err(error) => SendInputSubmissionOutcome::OutcomeUnknown(error),
+        }
     }
 
     pub(crate) async fn send_inter_agent_communication(
@@ -366,12 +413,12 @@ impl LocalAgentControl {
         .await
     }
 
-    async fn handle_thread_request_result(
+    async fn handle_thread_request_result<T>(
         &self,
         agent_id: ThreadId,
         state: &Arc<ThreadManagerState>,
-        result: CodexResult<String>,
-    ) -> CodexResult<String> {
+        result: CodexResult<T>,
+    ) -> CodexResult<T> {
         if result
             .as_ref()
             .is_err_and(|err| matches!(err.details(), CodexErrorDetails::InternalAgentDied))
@@ -395,6 +442,34 @@ impl LocalAgentControl {
         thread.agent_status().await
     }
 
+    pub(crate) async fn get_rencrow_execution_evidence(
+        &self,
+        agent_id: ThreadId,
+        parent_thread_id: ThreadId,
+    ) -> Option<crate::rencrow_execution_guard::GuardExecutionEvidence> {
+        let state = self.upgrade().ok()?;
+        let thread = state.get_thread(agent_id).await.ok()?;
+        if !matches!(thread.agent_status().await, AgentStatus::Completed(_)) {
+            return None;
+        }
+        thread
+            .session
+            .rencrow_execution_evidence_for_parent(parent_thread_id)
+            .await
+    }
+
+    /// Resolve the child's effective edit contract. Unknown threads/configs are
+    /// represented as `None` so callers can fail closed.
+    pub(crate) async fn get_rencrow_child_requires_edit(&self, agent_id: ThreadId) -> Option<bool> {
+        let state = self.upgrade().ok()?;
+        let thread = state.get_thread(agent_id).await.ok()?;
+        let config = thread.config().await;
+        config
+            .rencrow_execution_guard
+            .as_ref()
+            .map(codex_config::RencrowExecutionGuard::requires_edit)
+    }
+
     pub(crate) fn register_session_root(
         &self,
         current_thread_id: ThreadId,
@@ -407,6 +482,20 @@ impl LocalAgentControl {
 
     pub(crate) fn get_agent_metadata(&self, agent_id: ThreadId) -> Option<AgentMetadata> {
         self.state.agent_metadata_for_thread(agent_id)
+    }
+
+    /// Atomically sample a loaded child's current turn generation and status.
+    pub(crate) async fn get_agent_status_generation(
+        &self,
+        agent_id: ThreadId,
+    ) -> CodexResult<(Option<String>, AgentStatus)> {
+        let state = self.upgrade()?;
+        let thread = state.get_thread(agent_id).await?;
+        Ok(thread.session.agent_status_generation().await)
+    }
+
+    pub(crate) fn has_registered_agents(&self) -> bool {
+        !self.state.live_agents().is_empty()
     }
 
     pub(crate) fn ensure_agent_known(&self, agent_id: ThreadId) -> CodexResult<AgentMetadata> {
@@ -605,80 +694,214 @@ impl LocalAgentControl {
         };
         let control = self.clone();
         tokio::spawn(async move {
-            let status = match control.subscribe_status(child_thread_id).await {
-                Ok(mut status_rx) => {
-                    let mut status = status_rx.borrow().clone();
-                    while !is_final(&status) {
-                        if status_rx.changed().await.is_err() {
-                            status = control.get_status(child_thread_id).await;
-                            break;
-                        }
-                        status = status_rx.borrow().clone();
+            let health_enabled =
+                health::enabled_for_parent_and_child(&control, parent_thread_id, child_thread_id)
+                    .await;
+            let mut health_delivery = health::HealthDeliveryState::default();
+            let Ok(manager) = control.upgrade() else {
+                return;
+            };
+            let child_thread = match manager.get_thread(child_thread_id).await {
+                Ok(child_thread) => child_thread,
+                Err(_) => {
+                    if health_enabled {
+                        health::deliver(
+                            &control,
+                            parent_thread_id,
+                            child_thread_id,
+                            health::observation_unavailable(
+                                None,
+                                0,
+                                now_unix_timestamp_ms(),
+                                "status_subscription_unavailable",
+                            ),
+                            &mut health_delivery,
+                        )
+                        .await;
+                    } else if let Ok(parent_thread) = manager.get_thread(parent_thread_id).await {
+                        parent_thread
+                            .inject_fragment_without_turn(SubagentNotification::new(
+                                child_reference.as_str(),
+                                AgentStatus::NotFound,
+                            ))
+                            .await;
                     }
-                    status
+                    return;
                 }
-                Err(_) => control.get_status(child_thread_id).await,
             };
-            if !is_final(&status) {
-                return;
-            }
-
-            let Ok(state) = control.upgrade() else {
-                return;
-            };
-            let child_thread = state.get_thread(child_thread_id).await.ok();
-            let child_uses_multi_agent_v2 = match child_thread.as_ref() {
-                Some(child_thread) => {
-                    child_thread.multi_agent_version() == Some(MultiAgentVersion::V2)
+            let watched_runtime = Arc::as_ptr(&child_thread) as usize;
+            let mut status_rx = child_thread.subscribe_status();
+            drop(child_thread);
+            drop(manager);
+            let mut notified_terminal: Option<(String, AgentStatus)> = None;
+            loop {
+                let Ok(manager) = control.upgrade() else {
+                    return;
+                };
+                let Ok(child_thread) = manager.get_thread(child_thread_id).await else {
+                    let status = status_rx.borrow().clone();
+                    if health_enabled
+                        && matches!(status, AgentStatus::PendingInit | AgentStatus::Running)
+                    {
+                        health::deliver(
+                            &control,
+                            parent_thread_id,
+                            child_thread_id,
+                            health::observation_unavailable(
+                                None,
+                                0,
+                                now_unix_timestamp_ms(),
+                                "child_session_unavailable",
+                            ),
+                            &mut health_delivery,
+                        )
+                        .await;
+                    }
+                    return;
+                };
+                let (turn_id, status) = child_thread.session.agent_status_generation().await;
+                let runtime_identity = Arc::as_ptr(&child_thread) as usize;
+                if health_enabled && watched_runtime != runtime_identity {
+                    return;
                 }
-                None => true,
-            };
-            if child_agent_path.is_some() && child_uses_multi_agent_v2 {
-                let Some(child_agent_path) = child_agent_path.clone() else {
-                    return;
-                };
-                let Some(parent_agent_path) = child_agent_path
-                    .as_str()
-                    .rsplit_once('/')
-                    .and_then(|(parent, _)| AgentPath::try_from(parent).ok())
-                else {
-                    return;
-                };
-                let Some(message) = format_inter_agent_completion_message(
-                    parent_agent_path.clone(),
-                    child_agent_path.clone(),
-                    &status,
-                ) else {
-                    return;
-                };
-                let communication = InterAgentCommunication::new(
-                    child_agent_path,
-                    parent_agent_path,
-                    Vec::new(),
-                    message,
-                    /*trigger_turn*/ false,
-                );
-                let context =
-                    AgentCommunicationContext::new(AgentCommunicationKind::Result, child_thread_id);
-                let _ = control
-                    .send_inter_agent_communication(
+                let child_uses_multi_agent_v2 =
+                    child_thread.multi_agent_version() == Some(MultiAgentVersion::V2);
+                if health_enabled {
+                    health::observe(
+                        &control,
                         parent_thread_id,
-                        communication,
-                        context,
-                        TurnStartOptions::default(),
+                        child_thread_id,
+                        &child_thread,
+                        &status,
+                        &mut health_delivery,
                     )
                     .await;
-                return;
+                }
+                drop(child_thread);
+                drop(manager);
+                if !is_final(&status) {
+                    match tokio::time::timeout(Duration::from_secs(30), status_rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) => {
+                            // A loaded replacement has its own watcher; an unloaded active child
+                            // is an observation loss, not proof that its work stopped.
+                            if health_enabled
+                                && matches!(status, AgentStatus::PendingInit | AgentStatus::Running)
+                                && let Ok(manager) = control.upgrade()
+                                && manager.get_thread(child_thread_id).await.is_err()
+                            {
+                                health::deliver(
+                                    &control,
+                                    parent_thread_id,
+                                    child_thread_id,
+                                    health::observation_unavailable(
+                                        turn_id.clone(),
+                                        0,
+                                        now_unix_timestamp_ms(),
+                                        "status_observation_closed",
+                                    ),
+                                    &mut health_delivery,
+                                )
+                                .await;
+                            }
+                            return;
+                        }
+                        Err(_) => {
+                            let Ok(manager) = control.upgrade() else {
+                                return;
+                            };
+                            if manager.get_thread(parent_thread_id).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let generation = turn_id
+                    .clone()
+                    .unwrap_or_else(|| format!("status:{status:?}"));
+                let should_exit_after_notification = matches!(&status, AgentStatus::Shutdown);
+                if notified_terminal.as_ref() == Some(&(generation.clone(), status.clone())) {
+                    match tokio::time::timeout(Duration::from_secs(30), status_rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) => return,
+                        Err(_) => {
+                            let Ok(manager) = control.upgrade() else {
+                                return;
+                            };
+                            if manager.get_thread(parent_thread_id).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                notified_terminal = Some((generation, status.clone()));
+                let completion_event_key = turn_id
+                    .as_deref()
+                    .map(|turn_id| format!("child-result:{child_thread_id}:{turn_id}"));
+                let Ok(state) = control.upgrade() else {
+                    return;
+                };
+                if child_agent_path.is_some() && child_uses_multi_agent_v2 {
+                    let Some(child_agent_path) = child_agent_path.clone() else {
+                        continue;
+                    };
+                    let Some(parent_agent_path) = child_agent_path
+                        .as_str()
+                        .rsplit_once('/')
+                        .and_then(|(parent, _)| AgentPath::try_from(parent).ok())
+                    else {
+                        continue;
+                    };
+                    let Some(message) = format_inter_agent_completion_message(
+                        parent_agent_path.clone(),
+                        child_agent_path.clone(),
+                        &status,
+                    ) else {
+                        continue;
+                    };
+                    let communication = InterAgentCommunication::new(
+                        child_agent_path,
+                        parent_agent_path,
+                        Vec::new(),
+                        message,
+                        /*trigger_turn*/ false,
+                    );
+                    let context = AgentCommunicationContext::new(
+                        AgentCommunicationKind::Result,
+                        child_thread_id,
+                    );
+                    let _ = control
+                        .send_inter_agent_communication(
+                            parent_thread_id,
+                            communication,
+                            context,
+                            TurnStartOptions::default(),
+                        )
+                        .await;
+                    if let Some(event_key) = completion_event_key.as_deref()
+                        && let Ok(parent_thread) = state.get_thread(parent_thread_id).await
+                    {
+                        super::autonomous_completion::wake_parent(&parent_thread, event_key).await;
+                    }
+                } else if let Ok(parent_thread) = state.get_thread(parent_thread_id).await {
+                    parent_thread
+                        .inject_fragment_without_turn(SubagentNotification::new(
+                            child_reference.as_str(),
+                            status,
+                        ))
+                        .await;
+                    if let Some(event_key) = completion_event_key.as_deref() {
+                        super::autonomous_completion::wake_parent(&parent_thread, event_key).await;
+                    }
+                } else {
+                    return;
+                }
+                if should_exit_after_notification {
+                    return;
+                }
             }
-            let Ok(parent_thread) = state.get_thread(parent_thread_id).await else {
-                return;
-            };
-            parent_thread
-                .inject_fragment_without_turn(SubagentNotification::new(
-                    child_reference.as_str(),
-                    status,
-                ))
-                .await;
         });
     }
 
@@ -738,7 +961,7 @@ impl LocalAgentControl {
         Ok((session_source, agent_metadata))
     }
 
-    fn upgrade(&self) -> CodexResult<Arc<ThreadManagerState>> {
+    pub(super) fn upgrade(&self) -> CodexResult<Arc<ThreadManagerState>> {
         self.manager
             .upgrade()
             .ok_or_else(|| CodexErr::UnsupportedOperation("thread manager dropped".to_string()))

@@ -38,6 +38,7 @@ const AGENT_TYPE_UNAVAILABLE_ERROR: &str = "agent type is currently not availabl
 struct AgentRoleOverrides {
     developer_instructions: Option<String>,
     model: Option<String>,
+    model_provider: Option<String>,
     model_reasoning_effort: Option<ReasoningEffort>,
     model_reasoning_summary: Option<ReasoningSummary>,
     model_verbosity: Option<Verbosity>,
@@ -54,6 +55,7 @@ pub(crate) async fn apply_role_to_config(
     role_name: Option<&str>,
 ) -> Result<(), String> {
     let role_name = role_name.unwrap_or(DEFAULT_ROLE_NAME);
+    ensure_agent_role_enabled(config, Some(role_name))?;
 
     let role = resolve_role_config(config, role_name)
         .cloned()
@@ -105,6 +107,68 @@ async fn apply_role_security_to_config_inner(
     Ok(())
 }
 
+/// Applies only the model and reasoning effort from an inherited parent role.
+///
+/// Full-history forks already inherit the parent's effective runtime and security config. This
+/// helper keeps C16 model precedence independent without replaying provider, prompt, or permission
+/// settings from the role file onto that live config.
+pub(crate) async fn apply_role_model_and_effort(
+    config: &mut Config,
+    role_name: &str,
+) -> Result<bool, String> {
+    let role = resolve_role_config(config, role_name)
+        .cloned()
+        .ok_or_else(|| format!("unknown agent_type '{role_name}'"))?;
+    let Some(config_file) = role.config_file.as_ref() else {
+        return Ok(false);
+    };
+    let is_built_in = !config.agent_roles.contains_key(role_name);
+    let role_layer_toml = load_role_layer_toml(config, config_file, is_built_in, role_name)
+        .await
+        .map_err(|err| {
+            tracing::warn!("failed to read model settings for inherited role: {err}");
+            AGENT_TYPE_UNAVAILABLE_ERROR.to_string()
+        })?;
+    let role_config = deserialize_config_toml_with_base(role_layer_toml, &config.codex_home)
+        .map_err(|err| {
+            tracing::warn!("failed to read model settings for inherited role: {err}");
+            AGENT_TYPE_UNAVAILABLE_ERROR.to_string()
+        })?;
+
+    let model_changed = role_config
+        .model
+        .as_ref()
+        .is_some_and(|model| config.model.as_ref() != Some(model));
+    let effort_changed = role_config
+        .model_reasoning_effort
+        .as_ref()
+        .is_some_and(|effort| config.model_reasoning_effort.as_ref() != Some(effort));
+    if let Some(model) = role_config.model {
+        config.model = Some(model);
+    }
+    if let Some(reasoning_effort) = role_config.model_reasoning_effort {
+        config.model_reasoning_effort = Some(reasoning_effort);
+    }
+    Ok(model_changed || effort_changed)
+}
+
+pub(crate) fn ensure_agent_role_enabled(
+    config: &Config,
+    role_name: Option<&str>,
+) -> Result<(), String> {
+    let role_name = role_name.unwrap_or(DEFAULT_ROLE_NAME);
+    if config
+        .agent_roles
+        .get(role_name)
+        .is_some_and(|role| role.enabled == Some(false))
+    {
+        return Err(format!(
+            "agent_type '{role_name}' is unavailable because this role is disabled"
+        ));
+    }
+    Ok(())
+}
+
 async fn apply_role_to_config_inner(
     config: &mut Config,
     role_name: &str,
@@ -123,9 +187,33 @@ async fn apply_role_to_config_inner(
         role_config.rencrow_tool_allowlist.clone(),
         role_config.rencrow_read_only,
     );
+    if role_config
+        .rencrow_execution_guard
+        .as_ref()
+        .is_some_and(|guard| {
+            guard.task_kind == Some(codex_config::RencrowTaskKind::ReadOnly) && guard.require_edit
+        })
+    {
+        return Err(anyhow!("read_only task_kind cannot require_edit"));
+    }
+    let execution_guard = codex_config::RencrowExecutionGuard::narrow(
+        config.rencrow_execution_guard.clone(),
+        role_config.rencrow_execution_guard,
+    );
+    if read_only
+        && execution_guard
+            .as_ref()
+            .is_some_and(codex_config::RencrowExecutionGuard::requires_edit)
+    {
+        return Err(anyhow!("read-only permissions conflict with required edit"));
+    }
+    config.rencrow_execution_guard = execution_guard.clone();
+    config.rencrow_tool_allowlist = tool_allowlist.clone();
+    config.rencrow_read_only = read_only;
     let mut overrides = AgentRoleOverrides {
         developer_instructions: role_config.developer_instructions,
         model: role_config.model,
+        model_provider: role_config.model_provider,
         model_reasoning_effort: role_config.model_reasoning_effort,
         model_reasoning_summary: role_config.model_reasoning_summary,
         model_verbosity: role_config.model_verbosity,
@@ -172,6 +260,7 @@ async fn apply_role_to_config_inner(
     *config = role_overrides::build_next_config(config, role_layer_toml, &overrides)?;
     config.rencrow_tool_allowlist = tool_allowlist;
     config.rencrow_read_only = read_only;
+    config.rencrow_execution_guard = execution_guard;
     Ok(())
 }
 
@@ -246,6 +335,46 @@ mod role_overrides {
         next_config.config_layer_stack = build_config_layer_stack(config, &role_layer_toml)?;
         if let Some(model) = &overrides.model {
             next_config.model = Some(model.clone());
+        }
+        if let Some(provider_id) = &overrides.model_provider {
+            if let Some(required_provider_id) = config.config_layer_stack.required_model_provider()
+                && required_provider_id != provider_id.as_str()
+            {
+                return Err(anyhow!(
+                    "agent role model_provider '{provider_id}' conflicts with required provider '{required_provider_id}'"
+                ));
+            }
+            let provider = config
+                .model_providers
+                .get(provider_id)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!("agent role references unknown model provider '{provider_id}'")
+                })?;
+            let provider_changed = config.model_provider_id.as_str() != provider_id.as_str()
+                || config.model_provider != provider;
+            next_config.model_provider_id = provider_id.clone();
+            next_config.model_provider = provider;
+            if provider_changed {
+                if config
+                    .config_layer_stack
+                    .requirements_toml()
+                    .model_catalog_json
+                    .is_some()
+                {
+                    return Err(anyhow!(
+                        "agent role provider change conflicts with required model_catalog_json"
+                    ));
+                }
+                next_config.model_catalog = None;
+                if matches!(
+                    config.base_instructions_provenance,
+                    Some(BaseInstructionsProvenance::Model { .. })
+                ) {
+                    next_config.base_instructions = None;
+                    next_config.base_instructions_provenance = None;
+                }
+            }
         }
         if let Some(instructions) = &overrides.developer_instructions {
             next_config.developer_instructions = Some(instructions.clone());
@@ -341,7 +470,7 @@ pub(crate) mod spawn_tool_spec {
         let mut seen = BTreeSet::new();
         let mut formatted_roles = Vec::new();
         for (name, declaration) in user_defined_roles {
-            if seen.insert(name.as_str()) {
+            if seen.insert(name.as_str()) && declaration.enabled != Some(false) {
                 formatted_roles.push(format_role(name, declaration));
             }
         }
@@ -374,16 +503,16 @@ pub(crate) mod spawn_tool_spec {
                         .and_then(TomlValue::as_str);
                     match (model, reasoning_effort) {
                         (Some(model), Some(reasoning_effort)) => format!(
-                            "\n- This role's model is set to `{model}` and its reasoning effort is set to `{reasoning_effort}`. These settings cannot be changed."
+                            "\n- This role defaults to model `{model}` and reasoning effort `{reasoning_effort}`. When provided, explicit spawn arguments take precedence for either setting."
                         ),
                         (Some(model), None) => {
                             format!(
-                                "\n- This role's model is set to `{model}` and cannot be changed."
+                                "\n- This role defaults to model `{model}`. An explicit spawn model takes precedence when provided."
                             )
                         }
                         (None, Some(reasoning_effort)) => {
                             format!(
-                                "\n- This role's reasoning effort is set to `{reasoning_effort}` and cannot be changed."
+                                "\n- This role defaults to reasoning effort `{reasoning_effort}`. An explicit spawn reasoning effort takes precedence when provided."
                             )
                         }
                         (None, None) => String::new(),
@@ -407,6 +536,7 @@ mod built_in {
                 (
                     DEFAULT_ROLE_NAME.to_string(),
                     AgentRoleConfig {
+                        enabled: None,
                         description: Some("Default agent.".to_string()),
                         config_file: None,
                         nickname_candidates: None,
@@ -415,6 +545,7 @@ mod built_in {
                 (
                     "explorer".to_string(),
                     AgentRoleConfig {
+                        enabled: None,
                         description: Some(r#"Use `explorer` for specific codebase questions.
 Explorers are fast and authoritative.
 They must be used to ask specific, well-scoped questions on the codebase.
@@ -429,6 +560,7 @@ Rules:
                 (
                     "worker".to_string(),
                     AgentRoleConfig {
+                        enabled: None,
                         description: Some(r#"Use for execution and production work.
 Typical tasks:
 - Implement part of a feature

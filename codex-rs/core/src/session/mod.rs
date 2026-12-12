@@ -1,4 +1,8 @@
 // Modified by RenCrow Switch Core, 2026-09-22: intake and validated checkpoint integration.
+pub(crate) mod child_dispatch;
+mod child_monitor;
+mod trace_init;
+pub(crate) use trace_init::SessionTraceInit;
 mod rencrow_compaction;
 pub(crate) use rencrow_compaction::RenCrowCheckpoint;
 pub(crate) mod startup;
@@ -229,6 +233,25 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::exec_output::StreamOutput;
 
 mod code_mode_warning;
+pub(crate) mod common_harness;
+pub(crate) mod common_harness_completion;
+pub(crate) mod common_harness_deadline;
+mod common_harness_evidence_rebind;
+mod common_harness_inference;
+pub(crate) mod common_harness_iteration;
+mod common_harness_native_patch_recovery;
+mod common_harness_prompt;
+mod common_harness_task_result;
+mod common_harness_writer;
+mod completion_children;
+pub(crate) use completion_children::CompletionReviewChildGeneration;
+pub(crate) use completion_children::CompletionReviewChildIdentity;
+pub(crate) mod completion_persistence;
+mod completion_recovery;
+mod completion_review;
+pub(crate) use completion_review::CompletionReviewRetryRequest;
+pub(crate) use completion_review::CompletionReviewSelectionOutcome;
+mod completion_review_deadline;
 pub(crate) mod context_window;
 mod daemon_recovery;
 mod environment;
@@ -244,6 +267,7 @@ mod mcp;
 mod mcp_prewarm;
 mod mcp_refresh;
 mod mcp_runtime;
+pub(crate) mod model_settings_receipt;
 pub(crate) mod multi_agents;
 mod plugin_selection;
 mod realtime_history;
@@ -256,6 +280,7 @@ pub(crate) mod session;
 mod step_activation;
 pub(crate) mod step_context;
 pub(crate) mod step_settings;
+mod task_context_boundary;
 mod thread_settings;
 pub(crate) mod time_reminder;
 mod token_budget;
@@ -313,6 +338,8 @@ use crate::shell;
 use crate::state::AcceptedUserInputResponse;
 use crate::state::AutoCompactWindowIds;
 use crate::state::AutoCompactWindowSnapshot;
+use crate::state::ExplicitExecCancelReceipt;
+use crate::state::PendingApproval;
 use crate::state::PendingRequestPermissions;
 use crate::state::ReasoningEffortPin;
 use crate::state::SessionServices;
@@ -989,7 +1016,9 @@ impl Session {
             analytics_events_client,
             image_store,
             thread_store,
-            parent_rollout_thread_trace,
+            SessionTraceInit::Automatic {
+                parent: parent_rollout_thread_trace,
+            },
             attestation_provider,
             external_time_provider,
             multi_agent_version,
@@ -1496,6 +1525,11 @@ impl Session {
         }
     }
 
+    #[instrument(
+        name = "session.try_ensure_rollout_materialized",
+        level = "trace",
+        skip_all
+    )]
     pub(crate) async fn try_ensure_rollout_materialized(
         &self,
         context: PersistContext,
@@ -1621,6 +1655,8 @@ impl Session {
     }
 
     async fn record_initial_history(&self, conversation_history: InitialHistory) {
+        self.restore_autonomous_completion_snapshot(conversation_history.get_rollout_items())
+            .await;
         let (is_subagent, is_paginated_subagent) = {
             let state = self.state.lock().await;
             let session_configuration = &state.session_configuration;
@@ -1650,19 +1686,54 @@ impl Session {
             }
             InitialHistory::Resumed(resumed_history) => {
                 let turn_context = self.new_default_turn().await;
+                let same_thread_resume = resumed_history.conversation_id == self.thread_id();
                 let rollout_items = resumed_history.history;
-                if matches!(
-                    rollout_items.iter().rev().find_map(|item| match item {
-                        RolloutItem::EventMsg(event) => agent_status_from_event(event),
-                        _ => None,
-                    }),
-                    Some(AgentStatus::Interrupted)
-                ) {
-                    self.agent_status.send_replace(AgentStatus::Interrupted);
+                let last_status_event = rollout_items.iter().rev().find_map(|item| match item {
+                    RolloutItem::EventMsg(event) if agent_status_from_event(event).is_some() => {
+                        Some(event)
+                    }
+                    _ => None,
+                });
+                let restored_status = last_status_event.and_then(|event| {
+                    let status = agent_status_from_event(event)?;
+                    if matches!(&status, AgentStatus::Interrupted) {
+                        return Some(status);
+                    }
+
+                    let EventMsg::TurnAborted(aborted) = event else {
+                        return None;
+                    };
+                    if !same_thread_resume
+                        || !is_subagent
+                        || aborted.reason != codex_protocol::protocol::TurnAbortReason::ReviewEnded
+                    {
+                        return None;
+                    }
+
+                    let latest_started_turn_id =
+                        rollout_items.iter().rev().find_map(|item| match item {
+                            RolloutItem::EventMsg(EventMsg::TurnStarted(started)) => {
+                                Some(started.turn_id.as_str())
+                            }
+                            _ => None,
+                        });
+                    matches!(
+                        (aborted.turn_id.as_deref(), latest_started_turn_id),
+                        (Some(aborted_turn_id), Some(started_turn_id))
+                            if aborted_turn_id == started_turn_id
+                    )
+                    .then_some(status)
+                });
+                if let Some(status) = restored_status {
+                    self.agent_status.send_replace(status);
                 }
                 let previous_turn_settings = self
                     .apply_rollout_reconstruction(&turn_context, &rollout_items)
                     .await;
+                if same_thread_resume {
+                    self.recover_legacy_blocked_tool_calls(&turn_context, &rollout_items)
+                        .await;
+                }
 
                 // If resuming, warn when the last recorded model differs from the current one.
                 let curr: &str = turn_context.model_info().slug.as_str();
@@ -1889,6 +1960,65 @@ impl Session {
                 .await;
         }
         previous_turn_settings
+    }
+
+    async fn recover_legacy_blocked_tool_calls(
+        &self,
+        turn_context: &Arc<TurnContext>,
+        rollout_items: &[RolloutItem],
+    ) {
+        let candidates = rollout_reconstruction::legacy_blocked_tool_call_responses(
+            rollout_items,
+            &self.thread_id().to_string(),
+        );
+        if candidates.is_empty() {
+            return;
+        }
+
+        let history = self.clone_history().await;
+        let call_ids = history
+            .annotated_items()
+            .iter()
+            .filter_map(|envelope| match &envelope.item {
+                ResponseItem::FunctionCall { call_id, .. }
+                | ResponseItem::CustomToolCall { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>();
+        let output_call_ids = history
+            .annotated_items()
+            .iter()
+            .filter_map(|envelope| match &envelope.item {
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(call_id),
+                    ..
+                }
+                | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>();
+        let recoveries = candidates
+            .into_iter()
+            .filter(|envelope| match &envelope.item {
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(call_id),
+                    ..
+                } => call_ids.contains(call_id) && !output_call_ids.contains(call_id),
+                ResponseItem::CustomToolCallOutput { call_id, .. } => {
+                    call_ids.contains(call_id) && !output_call_ids.contains(call_id)
+                }
+                _ => false,
+            })
+            .collect::<Vec<_>>();
+        if recoveries.is_empty() {
+            return;
+        }
+        self.record_annotated_conversation_items(
+            turn_context,
+            turn_context.model_info(),
+            recoveries,
+        )
+        .await;
     }
 
     async fn set_auto_compact_window_estimated_prefill_for_scope(
@@ -2423,6 +2553,7 @@ impl Session {
 
     /// Persist the event to rollout and send it to clients.
     pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+        self.log_child_event(turn_context, &msg);
         let legacy_source = msg.clone();
         if let EventMsg::Error(error) = &legacy_source
             && error
@@ -2507,10 +2638,18 @@ impl Session {
             return;
         };
 
-        let status = match turn_context.terminal_error.lock().await.take() {
+        let terminal_error = { turn_context.terminal_error.lock().await.take() };
+        let status = match terminal_error {
             Some(error) => {
                 let status = AgentStatus::Errored(error.message);
-                self.agent_status.send_replace(status.clone());
+                let state = self.state.lock().await;
+                if state
+                    .last_started_turn_id
+                    .as_deref()
+                    .is_none_or(|turn_id| turn_id == turn_context.sub_id.as_str())
+                {
+                    self.agent_status.send_replace(status.clone());
+                }
                 status
             }
             None => {
@@ -2668,12 +2807,92 @@ impl Session {
 
     async fn deliver_event_raw(&self, event: Event) {
         // Record the last known agent status.
-        if let Some(status) = agent_status_from_event(&event.msg) {
-            self.agent_status.send_replace(status);
+        let child_monitor_enabled = self.features.enabled(Feature::RencrowChildMonitor);
+        let status = if child_monitor_enabled
+            && matches!(&event.msg, EventMsg::Error(error) if !error.affects_turn_status())
+        {
+            None
+        } else {
+            agent_status_from_event(&event.msg)
+        };
+        if let Some(status) = status {
+            let turn_scoped = matches!(
+                &event.msg,
+                EventMsg::TurnStarted(_)
+                    | EventMsg::TurnComplete(_)
+                    | EventMsg::TurnAborted(_)
+                    | EventMsg::Error(_)
+            );
+            loop {
+                let (is_current_turn, wait_for_monitor) = {
+                    let state = self.state.lock().await;
+                    let is_current_turn = !turn_scoped
+                        || state
+                            .last_started_turn_id
+                            .as_deref()
+                            .is_none_or(|turn_id| turn_id == event.id.as_str());
+                    if !is_current_turn {
+                        (false, false)
+                    } else if child_monitor_enabled {
+                        match self.child_monitor.try_lock() {
+                            Ok(mut monitor) => {
+                                monitor.observe(&event.id, &event.msg, now_unix_timestamp_ms());
+                                self.agent_status.send_replace(status.clone());
+                                (true, false)
+                            }
+                            Err(_) => (true, true),
+                        }
+                    } else {
+                        self.agent_status.send_replace(status.clone());
+                        (true, false)
+                    }
+                };
+                if !is_current_turn {
+                    break;
+                }
+                if wait_for_monitor {
+                    {
+                        let _monitor = self.child_monitor.lock().await;
+                    }
+                } else {
+                    break;
+                }
+            }
+            // A late status event may describe the previous turn after a follow-up has already
+            // been admitted. Keep the event and its history; only suppress stale state writes.
+        } else if child_monitor_enabled {
+            // Non-status events may be emitted while SessionState is held by a producer. The
+            // monitor's own turn ID rejects stale events without acquiring that lock.
+            self.child_monitor
+                .lock()
+                .await
+                .observe(&event.id, &event.msg, now_unix_timestamp_ms());
         }
         if let Err(e) = self.tx_event.send(event).await {
             debug!("dropping event because channel is closed: {e}");
         }
+    }
+
+    pub(crate) async fn agent_status_generation(&self) -> (Option<String>, AgentStatus) {
+        let state = self.state.lock().await;
+        (
+            state.last_started_turn_id.clone(),
+            self.agent_status.borrow().clone(),
+        )
+    }
+
+    pub(crate) async fn child_monitor_snapshot(
+        &self,
+    ) -> Option<crate::agent::child_monitor::ChildMonitorSnapshot> {
+        if !self.features.enabled(Feature::RencrowChildMonitor) {
+            return None;
+        }
+        Some(
+            self.child_monitor
+                .lock()
+                .await
+                .snapshot_at(now_unix_timestamp_ms()),
+        )
     }
 
     pub(crate) async fn emit_turn_item_started(&self, turn_context: &TurnContext, item: &TurnItem) {
@@ -2885,7 +3104,7 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    pub async fn request_command_approval(
+    pub(crate) async fn request_command_approval(
         &self,
         turn_context: &TurnContext,
         kind: ExecApprovalKind,
@@ -2901,6 +3120,7 @@ impl Session {
         additional_permissions: Option<AdditionalPermissionProfile>,
         available_decisions: Option<Vec<ReviewDecision>>,
         plugin_attribution_override: Option<PluginCommandAttribution>,
+        explicit_exec_cancel_receipt: Option<Arc<ExplicitExecCancelReceipt>>,
     ) -> ReviewDecision {
         let _elicitation = self.services.elicitations.register();
         //  command-level approvals use `call_id`.
@@ -2910,10 +3130,30 @@ impl Session {
         let (tx_approve, rx_approve) = oneshot::channel();
         let prev_entry = {
             let mut active = self.active_turn.lock().await;
+            if explicit_exec_cancel_receipt.is_some() {
+                let Some(at) = active.as_mut() else {
+                    return ReviewDecision::Abort;
+                };
+                if at
+                    .task
+                    .as_ref()
+                    .is_none_or(|task| task.turn_context.sub_id != turn_context.sub_id)
+                {
+                    return ReviewDecision::Abort;
+                }
+            }
             match active.as_mut() {
                 Some(at) => {
                     let mut ts = at.turn_state.lock().await;
-                    ts.insert_pending_approval(effective_approval_id.clone(), tx_approve)
+                    ts.insert_pending_approval(
+                        effective_approval_id.clone(),
+                        PendingApproval {
+                            tx: tx_approve,
+                            call_id: call_id.clone(),
+                            turn_id: turn_context.sub_id.clone(),
+                            explicit_exec_cancel_receipt: explicit_exec_cancel_receipt.clone(),
+                        },
+                    )
                 }
                 None => None,
             }
@@ -2976,6 +3216,36 @@ impl Session {
         rx_approve.await.unwrap_or(ReviewDecision::Abort)
     }
 
+    pub(crate) async fn record_exec_approval_cancel(
+        &self,
+        approval_id: &str,
+        response_turn_id: Option<&str>,
+    ) -> Option<String> {
+        loop {
+            let retry_state = {
+                let active = self.active_turn.lock().await;
+                let active = active.as_ref()?;
+                let task_turn_id = active.task.as_ref()?.turn_context.sub_id.as_str();
+                if response_turn_id.is_some_and(|turn_id| turn_id != task_turn_id) {
+                    return None;
+                }
+                match active.turn_state.try_lock() {
+                    Ok(turn_state) => {
+                        return turn_state.record_explicit_exec_cancel(
+                            approval_id,
+                            response_turn_id,
+                            task_turn_id,
+                        );
+                    }
+                    Err(_) => Arc::clone(&active.turn_state),
+                }
+            };
+            {
+                let _turn_state = retry_state.lock().await;
+            }
+        }
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
@@ -2997,7 +3267,15 @@ impl Session {
             match active.as_mut() {
                 Some(at) => {
                     let mut ts = at.turn_state.lock().await;
-                    ts.insert_pending_approval(approval_id.clone(), tx_approve)
+                    ts.insert_pending_approval(
+                        approval_id.clone(),
+                        PendingApproval {
+                            tx: tx_approve,
+                            call_id: call_id.clone(),
+                            turn_id: turn_context.sub_id.clone(),
+                            explicit_exec_cancel_receipt: None,
+                        },
+                    )
                 }
                 None => None,
             }
@@ -3092,6 +3370,7 @@ impl Session {
                 approval_reason: None,
                 retry_reason: None,
                 network_approval_context: None,
+                explicit_exec_cancel_receipt: None,
             };
             let decision = tokio::select! {
                 biased;
@@ -3263,6 +3542,9 @@ impl Session {
         };
         match entry {
             Some((tx_response, acceptance_order)) => {
+                if self.features.enabled(Feature::RencrowChildMonitor) {
+                    self.child_monitor.lock().await.input_received(sub_id);
+                }
                 tx_response
                     .send(AcceptedUserInputResponse {
                         response,
@@ -3313,6 +3595,9 @@ impl Session {
                     originating_turn_state.as_ref(),
                 )
                 .await;
+                if self.features.enabled(Feature::RencrowChildMonitor) {
+                    self.child_monitor.lock().await.input_received(call_id);
+                }
                 entry.tx_response.send(response).ok();
             }
             None => {
@@ -3460,8 +3745,11 @@ impl Session {
             }
         };
         match entry {
-            Some(tx_approve) => {
-                tx_approve.send(decision).ok();
+            Some(pending) => {
+                if self.features.enabled(Feature::RencrowChildMonitor) {
+                    self.child_monitor.lock().await.input_received(approval_id);
+                }
+                pending.tx.send(decision).ok();
             }
             None => {
                 warn!("No pending approval found for call_id: {approval_id}");
@@ -3788,6 +4076,22 @@ impl Session {
         }
     }
 
+    /// Review turns preserve their parent's SessionSource, so TaskKind is the distinguishing fact.
+    pub(crate) async fn is_read_only_review_actor_for_turn(&self, turn: &TurnContext) -> bool {
+        if turn.config.rencrow_read_only {
+            return true;
+        }
+        self.active_turn
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|active| active.task.as_ref())
+            .is_some_and(|task| {
+                task.kind == crate::state::TaskKind::Review
+                    && task.turn_context.sub_id == turn.sub_id
+            })
+    }
+
     /// Captures one request-scoped view of dynamic state and retains it for the active turn.
     ///
     /// This may refresh filesystem-derived state. Normal turns should call it only from
@@ -4006,6 +4310,8 @@ impl Session {
         ])
         .await;
         self.send_raw_response_items(turn_context, items).await;
+        self.collect_child_communication(turn_context, &communication)
+            .await;
     }
 
     async fn maybe_warn_on_server_model_mismatch(
@@ -5280,6 +5586,10 @@ async fn build_hooks_config(
 #[cfg(test)]
 #[path = "elicitation_holders_tests.rs"]
 mod elicitation_holders_tests;
+
+#[cfg(test)]
+#[path = "review_status_resume_tests.rs"]
+mod review_status_resume_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;

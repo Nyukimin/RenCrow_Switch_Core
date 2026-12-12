@@ -5,7 +5,7 @@ export JUST_SHELL := justfile_directory() / "scripts/just-shell.py"
 set shell := ["python3", "-c", 'import os, runpy; runpy.run_path(os.environ["JUST_SHELL"], run_name="__main__")']
 set windows-shell := ["python", "-c", 'import os, runpy; runpy.run_path(os.environ["JUST_SHELL"], run_name="__main__")']
 
-rust_min_stack := "8388608" # 8 MiB
+rust_min_stack := "16777216" # 16 MiB
 python := if os_family() == "windows" { "python" } else { "python3" }
 
 # Display help
@@ -90,6 +90,15 @@ test *args:
 [windows]
 test *args:
     $env:RUST_MIN_STACK = "{{ rust_min_stack }}"; $env:NEXTEST_PROFILE = "local"; cargo nextest run --no-fail-fast @($args | Select-Object -Skip 1)
+
+# Run the fail-closed, Switch-specific basic regression set.
+[unix]
+test-switch-basic *args:
+    {{ python }} "{{ justfile_directory() }}/scripts/test_switch_basic.py" "$@"
+
+[windows]
+test-switch-basic *args:
+    {{ python }} "{{ justfile_directory() }}/scripts/test_switch_basic.py" @($args | Select-Object -Skip 1)
 
 # Run from the repository root so scripts that resolve paths from `cwd` see
 # the same layout they use in GitHub Actions.

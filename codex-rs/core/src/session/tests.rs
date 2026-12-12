@@ -1,4 +1,14 @@
+// Modified by RenCrow Switch Core, 2026-11-27: use real helpers and durable same-home recovery fixtures.
+// Modified by RenCrow Switch Core, 2026-11-21: initialize accepted revision history fixtures.
 // Modified by RenCrow Switch Core, 2026-09-22: handle durable compaction markers.
+#[path = "autonomous_completion_tests.rs"]
+mod autonomous_completion_tests;
+#[path = "c23_compaction_cold_restore_tests.rs"]
+mod c23_compaction_cold_restore_tests;
+#[path = "completion_recovery_tests.rs"]
+mod completion_recovery_tests;
+#[path = "completion_review_async_tests.rs"]
+mod completion_review_async_tests;
 #[path = "environment_read_only_tests.rs"]
 mod environment_read_only_tests;
 #[path = "notification_tests.rs"]
@@ -246,6 +256,20 @@ pub(crate) fn mcp_config_for_test(config: &crate::config::Config) -> Arc<codex_m
         &codex_core_plugins::PluginLoadOutcome::default(),
         std::iter::empty(),
     ))
+}
+
+/// Holds SessionState only around synchronous guard-test observations while keeping its type private.
+pub(crate) async fn with_locked_task_scope_for_execution_guard_test<R>(
+    session: &Session,
+    scope: crate::state::ActiveTaskScope,
+    needs_rebase: bool,
+    observe: impl FnOnce() -> R,
+) -> (R, bool) {
+    let mut state = session.state.lock().await;
+    state.active_task_scope = Some(scope);
+    state.rencrow_scope_needs_rebase = needs_rebase;
+    let result = observe();
+    (result, state.rencrow_scope_needs_rebase)
 }
 
 /// Updates both initial/current views before sharing a test turn context.
@@ -597,6 +621,207 @@ fn skill_message(text: &str) -> ResponseItem {
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     }
+}
+
+#[tokio::test]
+async fn stale_status_waiting_for_child_monitor_rechecks_turn_generation() {
+    use std::future::Future;
+    use std::task::Context;
+
+    use codex_protocol::protocol::AgentStatus;
+    use codex_protocol::protocol::Event;
+    use codex_protocol::protocol::EventMsg;
+
+    let (session, _turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .features
+                .enable(Feature::RencrowChildMonitor)
+                .expect("child monitor opt-in");
+        },
+    )
+    .await;
+    session.record_started_turn("old-turn").await;
+
+    let event = Event {
+        id: "old-turn".to_string(),
+        msg: EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: "old-turn".to_string(),
+            last_agent_message: None,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+        }),
+    };
+    let mut delivery = Box::pin(session.deliver_event_raw(event));
+    let delivery_is_pending = {
+        let _monitor_guard = session.child_monitor.lock().await;
+        let mut context = Context::from_waker(futures::task::noop_waker_ref());
+        Future::poll(delivery.as_mut(), &mut context).is_pending()
+    };
+    assert!(delivery_is_pending);
+
+    // The delivery must release SessionState before waiting for the monitor, so a newer
+    // generation can be recorded while the old event is blocked on that monitor.
+    session.record_started_turn("new-turn").await;
+    delivery.await;
+
+    assert_eq!(
+        session.agent_status_generation().await,
+        (Some("new-turn".to_string()), AgentStatus::Running)
+    );
+}
+
+#[tokio::test]
+async fn reviewer_dispatch_waiters_recheck_after_the_active_turn_changes() {
+    use std::future::Future;
+    use std::task::Context;
+    use std::task::Poll;
+
+    struct WaitForCancellation {
+        release_after_cancel: Option<std::sync::Arc<tokio::sync::Notify>>,
+    }
+
+    impl crate::tasks::SessionTask for WaitForCancellation {
+        fn kind(&self) -> crate::state::TaskKind {
+            crate::state::TaskKind::Regular
+        }
+
+        fn span_name(&self) -> &'static str {
+            "review_dispatch_wait_test"
+        }
+
+        async fn run(
+            self: std::sync::Arc<Self>,
+            _session: std::sync::Arc<Session>,
+            _ctx: std::sync::Arc<crate::session::turn_context::TurnContext>,
+            _input: Vec<crate::session::TurnInput>,
+            cancellation_token: tokio_util::sync::CancellationToken,
+        ) -> crate::tasks::SessionTaskResult {
+            cancellation_token.cancelled().await;
+            if let Some(release) = &self.release_after_cancel {
+                release.notified().await;
+            }
+            Err(codex_protocol::error::CodexErr::TurnAborted)
+        }
+    }
+
+    use codex_protocol::protocol::TurnAbortReason;
+
+    let (session, old_turn) = make_session_and_context().await;
+    let session = std::sync::Arc::new(session);
+    let old_turn = std::sync::Arc::new(old_turn);
+    let release_old_task = std::sync::Arc::new(tokio::sync::Notify::new());
+    session
+        .start_task(
+            old_turn.clone(),
+            Vec::new(),
+            WaitForCancellation {
+                release_after_cancel: Some(std::sync::Arc::clone(&release_old_task)),
+            },
+        )
+        .await;
+    let old_generation = old_turn.sub_id.clone();
+    let initial_epoch = session
+        .reviewer_tool_dispatch_snapshot(&old_generation)
+        .await
+        .expect("initial reviewer generation is active")
+        .0;
+    let old_turn_state = {
+        let active = session.active_turn.lock().await;
+        std::sync::Arc::clone(
+            &active
+                .as_ref()
+                .expect("started task has an active turn")
+                .turn_state,
+        )
+    };
+
+    let mut snapshot = Box::pin(session.reviewer_tool_dispatch_snapshot(&old_generation));
+    let mut registration = Box::pin(session.register_in_flight_tool_call(&old_generation));
+    let mut guarded_abort = Box::pin(session.abort_model_only_turn_if_active(
+        &old_generation,
+        initial_epoch,
+        TurnAbortReason::ReviewEnded,
+    ));
+    let mut retire_turn =
+        Box::pin(session.abort_turn_if_active(&old_generation, TurnAbortReason::ReviewEnded));
+    let (all_waited_for_turn_state, retire_result) = {
+        let _old_turn_state_guard = old_turn_state.lock().await;
+        let mut context = Context::from_waker(futures::task::noop_waker_ref());
+        let snapshot_waited = Future::poll(snapshot.as_mut(), &mut context).is_pending();
+        let registration_waited = Future::poll(registration.as_mut(), &mut context).is_pending();
+        let abort_waited = Future::poll(guarded_abort.as_mut(), &mut context).is_pending();
+        let retire_result = Future::poll(retire_turn.as_mut(), &mut context);
+        (
+            snapshot_waited && registration_waited && abort_waited,
+            retire_result,
+        )
+    };
+    assert!(all_waited_for_turn_state);
+
+    assert!(
+        session
+            .active_turn
+            .try_lock()
+            .expect("retirement released the active-turn lock")
+            .is_none(),
+        "retirement removes the old generation before waiting for its turn-state lock"
+    );
+    let new_turn = session.new_default_turn().await;
+    let new_generation = new_turn.sub_id.clone();
+    session
+        .start_task(
+            new_turn,
+            Vec::new(),
+            WaitForCancellation {
+                release_after_cancel: None,
+            },
+        )
+        .await;
+
+    // Poll the retirement and all lock waiters together. Retirement removes the old
+    // active turn before it waits for the turn-state lock. The replacement is active
+    // while each waiter wakes and re-checks its generation.
+    let retirement = async {
+        match retire_result {
+            Poll::Ready(retired) => retired,
+            Poll::Pending => retire_turn.await,
+        }
+    };
+    let waiter_recheck = async {
+        let (snapshot_result, registration_result, abort_result) =
+            tokio::join!(snapshot, registration, guarded_abort);
+        assert!(
+            session
+                .reviewer_tool_dispatch_snapshot(&new_generation)
+                .await
+                .is_some(),
+            "the replacement generation is active while old waiters re-check"
+        );
+        assert!(
+            session
+                .abort_turn_if_active(&new_generation, TurnAbortReason::ReviewEnded)
+                .await,
+            "the replacement generation is retired before the old task is released"
+        );
+        release_old_task.notify_one();
+        (snapshot_result, registration_result, abort_result)
+    };
+    let (retired, (snapshot_result, registration_result, abort_result)) =
+        tokio::join!(retirement, waiter_recheck);
+    assert!(retired, "the old turn was retired while waiters slept");
+
+    assert!(
+        !abort_result.expect("reviewer abort observation succeeds"),
+        "the old epoch cannot abort the replacement turn"
+    );
+    assert!(snapshot_result.is_none());
+    assert!(registration_result.is_none());
 }
 
 #[tokio::test]
@@ -4569,7 +4794,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
         .expect("thread should have rollout path")
 }
 
-async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
+pub(crate) async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
     let rollout_path = open_thread_persistence(session).await;
     session
         .ensure_rollout_materialized(PersistContext::Standard)
@@ -5006,8 +5231,14 @@ async fn emit_subagent_session_started_includes_fork_lineage_and_originator() {
 async fn resolved_environments_for_configuration(
     session_configuration: &SessionConfiguration,
     environment_selections: &[TurnEnvironmentSelection],
+    runtime_paths: Option<codex_exec_server::ExecServerRuntimePaths>,
 ) -> (Arc<EnvironmentManager>, TurnEnvironmentSnapshot) {
-    let environment_manager = Arc::new(EnvironmentManager::default_for_tests());
+    let environment_manager = Arc::new(match runtime_paths {
+        Some(runtime_paths) => {
+            EnvironmentManager::create_for_tests_with_local(None, runtime_paths).await
+        }
+        None => EnvironmentManager::default_for_tests(),
+    });
     let turn_environments = ThreadEnvironments::new(
         Arc::clone(&environment_manager),
         default_user_shell(),
@@ -5424,6 +5655,7 @@ enabled = false
     child_config.agent_roles.insert(
         "custom".to_string(),
         crate::config::AgentRoleConfig {
+            enabled: None,
             description: None,
             config_file: Some(role_path.to_path_buf()),
             nickname_candidates: None,
@@ -6102,7 +6334,9 @@ async fn session_new_fails_when_zsh_fork_enabled_without_packaged_zsh() {
             codex_thread_store::LocalThreadStoreConfig::from_config(config.as_ref()),
             /*state_db*/ None,
         )),
-        codex_rollout_trace::ThreadTraceContext::disabled(),
+        SessionTraceInit::Automatic {
+            parent: codex_rollout_trace::ThreadTraceContext::disabled(),
+        },
         /*attestation_provider*/ None,
         /*external_time_provider*/ None,
         Some(config.multi_agent_version_from_features()),
@@ -6288,9 +6522,12 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     );
 
     let state = SessionState::new(session_configuration.clone());
-    let (environment_manager, resolved_environments) =
-        resolved_environments_for_configuration(&session_configuration, &default_environments)
-            .await;
+    let (environment_manager, resolved_environments) = resolved_environments_for_configuration(
+        &session_configuration,
+        &default_environments,
+        None,
+    )
+    .await;
     let resolved_turn_environments = resolved_environments.clone();
     let turn_environments = Arc::new(ThreadEnvironments::new(
         environment_manager,
@@ -6424,6 +6661,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
         agent_status: agent_status_tx,
+        child_monitor: Mutex::new(crate::agent::child_monitor::ChildMonitor::default()),
         state: Mutex::new(state),
         thread_settings_persistence: Semaphore::new(/*permits*/ 1),
         managed_network_proxy_refresh_lock: Semaphore::new(/*permits*/ 1),
@@ -6506,6 +6744,110 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     session.mark_mcp_runtime_dirty();
     crate::guardian::test_host::install(&session, &turn_context.config);
     (session, turn_context)
+}
+
+/// Install and persist host-owned completion state for focused lifecycle tests.
+/// This bypasses the model-facing setter and is available only in test builds.
+pub(crate) async fn install_host_completion_fixture(
+    session: &Session,
+    root_task_id: &str,
+    completion_state: codex_history::task_context::CompletionState,
+) -> Result<(), String> {
+    if root_task_id.trim().is_empty() {
+        return Err("completion fixture requires a root task ID".into());
+    }
+    session.state.lock().await.rencrow_completion_state =
+        Some((root_task_id.to_string(), completion_state));
+    session.persist_autonomous_completion_snapshot().await
+}
+
+pub(crate) fn accepted_task_boundary_item(thread_id: &str, artifact_ref: &str) -> RolloutItem {
+    use codex_history::task_checkpoint_metadata::RenCrowTaskCheckpointMetadataV3;
+    use codex_history::task_checkpoint_metadata::TaskBoundarySourceFence;
+    use codex_history::task_context::AcceptedTaskReceipt;
+    use codex_history::task_context::BoundaryCandidate;
+    use codex_history::task_context::BoundaryMode;
+    use codex_history::task_context::StoredTaskState;
+    use codex_history::task_context::TaskState;
+    use codex_history::task_context::TaskStatus;
+    use std::collections::BTreeMap;
+
+    let boundary = BoundaryCandidate {
+        version: 1,
+        mode: BoundaryMode::Task,
+        thread_id: thread_id.into(),
+        root_task_id: "root".into(),
+        closed_task_id: "task-a".into(),
+        revision: 2,
+        closed_task_revision: 1,
+        goal: "review the accepted artifact".into(),
+        tasks: vec![TaskState {
+            id: "task-a".into(),
+            purpose: "prepare the accepted review artifact".into(),
+            status: TaskStatus::Completed,
+            depends_on: Vec::new(),
+        }],
+        current_task_id: None,
+        artifact_ref: artifact_ref.into(),
+        verification_ref: artifact_ref.into(),
+        decisions: Vec::new(),
+        constraints: Vec::new(),
+        completion_state: None,
+    };
+    let candidate_hash = codex_history::archive_reference::content_sha256(
+        &serde_json::to_string(&boundary).expect("serialize accepted task boundary"),
+    );
+    let task_state = StoredTaskState {
+        boundary,
+        completed: BTreeMap::from([(
+            "task-a".into(),
+            AcceptedTaskReceipt {
+                revision: 1,
+                result: "accepted review artifact is ready".into(),
+                artifact_ref: artifact_ref.into(),
+                verification_ref: artifact_ref.into(),
+            },
+        )]),
+        accepted_history: vec![],
+        parent_review_ref: "review:task-a".into(),
+        previous_revision: None,
+        previous_state_hash: None,
+        candidate_hash,
+        boundary_nonce: "accepted-review-boundary".into(),
+    };
+    task_state
+        .validate(thread_id)
+        .expect("accepted task boundary should validate");
+
+    let summary_text = "Accepted artifact and verification receipt.";
+    let mut envelope =
+        codex_history::ResponseItemEnvelope::new(codex_protocol::models::ResponseItem::Message {
+            id: None,
+            role: "user".into(),
+            content: vec![codex_protocol::models::ContentItem::InputText {
+                text: summary_text.into(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: Some(
+                codex_protocol::models::InternalChatMessageMetadataPassthrough {
+                    content_item_kinds: Some(vec![codex_protocol::models::ContentItemKind(
+                        "compaction.summary".into(),
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        });
+    let checkpoint = RenCrowTaskCheckpointMetadataV3::task_boundary(
+        summary_text,
+        serde_json::to_value(task_state).expect("serialize accepted task state"),
+        TaskBoundarySourceFence {
+            history_hash: "a".repeat(64),
+            removed_refs: Vec::new(),
+        },
+    );
+    envelope.metadata.get_or_insert_default().rencrow_compaction =
+        Some(serde_json::to_value(checkpoint).expect("serialize accepted checkpoint"));
+    RolloutItem::ResponseItem(envelope)
 }
 
 async fn make_session_with_config(
@@ -6643,7 +6985,9 @@ async fn make_session_with_config_and_rx(
             codex_thread_store::LocalThreadStoreConfig::from_config(config.as_ref()),
             /*state_db*/ None,
         )),
-        codex_rollout_trace::ThreadTraceContext::disabled(),
+        SessionTraceInit::Automatic {
+            parent: codex_rollout_trace::ThreadTraceContext::disabled(),
+        },
         /*attestation_provider*/ None,
         /*external_time_provider*/ None,
         Some(config.multi_agent_version_from_features()),
@@ -6663,6 +7007,23 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
     let codex_home = tempfile::tempdir().expect("create temp dir");
     let mut config = build_test_config(codex_home.path()).await;
     config.ephemeral = true;
+    make_session_with_history_config_and_runtime_paths(
+        initial_history,
+        session_source,
+        agent_control,
+        config,
+        None,
+    )
+    .await
+}
+
+async fn make_session_with_history_config_and_runtime_paths(
+    initial_history: InitialHistory,
+    session_source: SessionSource,
+    agent_control: LocalAgentControl,
+    config: Config,
+    runtime_paths: Option<codex_exec_server::ExecServerRuntimePaths>,
+) -> anyhow::Result<(Arc<Session>, async_channel::Receiver<Event>)> {
     let config = Arc::new(config);
     let auth_manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("Test API Key"));
     let models_manager = models_manager_with_provider(
@@ -6739,7 +7100,22 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
         config.codex_home.clone(),
         /*bundled_skills_enabled*/ true,
     ));
-    let environment_manager = Arc::new(EnvironmentManager::default_for_tests());
+    let trace_init = if runtime_paths.is_some() {
+        if !matches!(&initial_history, InitialHistory::Resumed(_)) {
+            anyhow::bail!("the persistent Common test factory requires resumed history");
+        }
+        let trace_root = config.codex_home.as_path().join("rollout-traces");
+        std::fs::create_dir_all(&trace_root)?;
+        SessionTraceInit::RootInDirectory(trace_root)
+    } else {
+        SessionTraceInit::Automatic {
+            parent: codex_rollout_trace::ThreadTraceContext::disabled(),
+        }
+    };
+    let environment_manager = Arc::new(match runtime_paths {
+        Some(paths) => EnvironmentManager::create_for_tests_with_local(None, paths).await,
+        None => EnvironmentManager::default_for_tests(),
+    });
 
     let session = Session::new(
         /*startup*/ None,
@@ -6782,7 +7158,7 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
                 .expect("state db should initialize"),
             ),
         )),
-        codex_rollout_trace::ThreadTraceContext::disabled(),
+        trace_init,
         /*attestation_provider*/ None,
         /*external_time_provider*/ None,
         Some(config.multi_agent_version_from_features()),
@@ -6792,6 +7168,94 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
     .await?;
 
     Ok((session, rx_event))
+}
+
+/// Reopen the same persisted Common task with real writer and filesystem helpers.
+pub(crate) async fn make_session_and_context_with_resumed_history_and_config(
+    codex_home: &Path,
+    cwd: &Path,
+    initial_history: InitialHistory,
+    runtime_paths: codex_exec_server::ExecServerRuntimePaths,
+    permission_profile: Option<PermissionProfile>,
+) -> anyhow::Result<(Arc<Session>, Arc<TurnContext>)> {
+    let mut config = build_test_config(codex_home).await;
+    config.ephemeral = false;
+    // This host-only cold fixture does not make model requests or prewarm a
+    // provider that belonged to the exited worker's mock server.
+    config.model_provider.supports_websockets = false;
+    config.cwd = cwd.to_path_buf().try_into()?;
+    config.rencrow_compaction = true;
+    config.rencrow_autonomous_completion = true;
+    config
+        .permissions
+        .set_permission_profile(PermissionProfile::workspace_write())?;
+    let go_cache = std::env::var_os("GOCACHE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| codex_home.join("go-cache"));
+    std::fs::create_dir_all(&go_cache)?;
+    config
+        .permissions
+        .shell_environment_policy
+        .r#set
+        .insert("GOCACHE".into(), go_cache.to_string_lossy().into_owned());
+    let (session, _events) = make_session_with_history_config_and_runtime_paths(
+        initial_history,
+        SessionSource::Cli,
+        LocalAgentControl::default(),
+        config,
+        Some(runtime_paths),
+    )
+    .await?;
+    let mut turn = session.new_default_turn().await;
+    if let Some(permission_profile) = permission_profile {
+        // Recovery fixtures reuse the exact effective profile recorded by the
+        // original request. Runtime discovery can materialize workspace roots
+        // differently after reopening, so bind this test turn to the original
+        // typed profile while keeping the real filesystem environment alive.
+        let turn_context = Arc::get_mut(&mut turn)
+            .expect("unique cold fixture turn before it is attached to a running task");
+        let turn_config = Arc::make_mut(&mut turn_context.config);
+        turn_config.workspace_roots.clear();
+        turn_config.permissions.set_workspace_roots(Vec::new());
+        turn_config
+            .permissions
+            .set_permission_profile(permission_profile.clone())?;
+        assert_eq!(
+            turn_config.permissions.effective_permission_profile(),
+            permission_profile,
+            "cold recovery fixture must retain the original typed effective permission profile"
+        );
+    }
+    c23_compaction_cold_restore_tests::install_active_turn(&session, Arc::clone(&turn)).await;
+    session
+        .services
+        .rollout_thread_trace
+        .record_codex_turn_started(turn.sub_id.as_str());
+    Ok((session, turn))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CommonHarnessPermissionSnapshotDiagnostics {
+    pub(crate) snapshot_ref: String,
+    pub(crate) approval_policy: String,
+    pub(crate) allow_login_shell: bool,
+    pub(crate) effective_profile_sha256: String,
+}
+
+pub(crate) fn common_harness_permission_snapshot_diagnostics_for_test(
+    config: &Config,
+) -> Result<CommonHarnessPermissionSnapshotDiagnostics, String> {
+    let effective_profile = config.permissions.effective_permission_profile();
+    let profile_bytes = serde_json::to_vec(&effective_profile)
+        .map_err(|error| format!("serialize effective permission profile for test: {error}"))?;
+    let profile_digest = <sha2::Sha256 as sha2::Digest>::digest(profile_bytes);
+    Ok(CommonHarnessPermissionSnapshotDiagnostics {
+        snapshot_ref: super::common_harness::permission_snapshot_ref(config)?,
+        approval_policy: config.permissions.approval_policy.value().to_string(),
+        allow_login_shell: config.permissions.allow_login_shell,
+        effective_profile_sha256: format!("sha256:{profile_digest:x}"),
+    })
 }
 
 #[tokio::test]
@@ -8090,6 +8554,339 @@ async fn spawn_task_turn_span_inherits_dispatch_trace_context() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn normal_idle_shutdown_preserves_open_contract_and_active_scope() {
+    let (session, _turn_context, _rx_event) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| config.rencrow_autonomous_completion = true,
+    )
+    .await;
+    let open =
+        serde_json::from_value::<codex_history::task_context::CompletionState>(serde_json::json!({
+            "contract_revision": 1,
+            "paused": false,
+            "conditions": [{
+                "id": "AC-1", "revision": 1, "result": "requested behavior works",
+                "scope": "test", "verification": "host check passed",
+                "acceptance_criteria": "the host check succeeds", "status": "open"
+            }],
+            "units": [{"id": "unit-1", "purpose": "complete behavior", "status": "planned"}],
+            "blocker": null
+        }))
+        .expect("open host contract fixture");
+    let scope = crate::state::ActiveTaskScope {
+        root_task_id: "root".into(),
+        task_id: "unit-1".into(),
+        task_revision: 1,
+        begin_call_id: "begin-1".into(),
+        start_history_cursor: 0,
+    };
+    {
+        let mut state = session.state.lock().await;
+        state.rencrow_completion_state = Some(("root".into(), open.clone()));
+        state.active_task_scope = Some(scope.clone());
+    }
+
+    handlers::shutdown_session_runtime(&session).await;
+
+    assert!(
+        !session.autonomous_completion_paused().await,
+        "idle transport shutdown must not pause an open autonomous contract"
+    );
+    let (root_task_id, actual_contract) = session
+        .autonomous_completion_current_state()
+        .await
+        .expect("shutdown must retain the host contract");
+    assert_eq!(root_task_id, "root");
+    assert_eq!(actual_contract, open);
+    assert_eq!(session.active_task_scope().await, Some(scope));
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn normal_session_shutdown_does_not_pause_a_completed_autonomous_contract() {
+    let (session, _turn_context, _rx_event) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| config.rencrow_autonomous_completion = true,
+    )
+    .await;
+    let completed =
+        serde_json::from_value::<codex_history::task_context::CompletionState>(serde_json::json!({
+            "contract_revision": 1,
+            "paused": false,
+            "conditions": [{
+                "id": "AC-1",
+                "revision": 1,
+                "result": "requested behavior works",
+                "scope": "test",
+                "verification": "host check passed",
+                "acceptance_criteria": "the host check succeeds",
+                "status": "satisfied"
+            }],
+            "units": [{
+                "id": "unit-1",
+                "purpose": "complete the requested behavior",
+                "status": "done"
+            }],
+            "blocker": null
+        }))
+        .expect("completed host contract fixture");
+    session.state.lock().await.rencrow_completion_state = Some(("root".into(), completed));
+
+    handlers::shutdown_session_runtime(&session).await;
+
+    assert!(
+        !session.autonomous_completion_paused().await,
+        "normal shutdown of a completed idle contract must not be persisted as a pause"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn shutdown_still_pauses_for_uncollected_children_or_disabled_completion_and_preserves_scope()
+{
+    let (session, _turn_context, _rx_event) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| config.rencrow_autonomous_completion = true,
+    )
+    .await;
+    let completed =
+        serde_json::from_value::<codex_history::task_context::CompletionState>(serde_json::json!({
+            "contract_revision": 1,
+            "paused": false,
+            "conditions": [{
+                "id": "AC-1", "revision": 1, "result": "requested behavior works",
+                "scope": "test", "verification": "host check passed",
+                "acceptance_criteria": "the host check succeeds", "status": "satisfied"
+            }],
+            "units": [{"id": "unit-1", "purpose": "complete behavior", "status": "done"}],
+            "blocker": null
+        }))
+        .expect("completed host contract fixture");
+    session.state.lock().await.rencrow_completion_state = Some(("root".into(), completed));
+    session
+        .state
+        .lock()
+        .await
+        .rencrow_completion_uncollected_children
+        .insert("child-1".into());
+
+    handlers::shutdown_session_runtime(&session).await;
+
+    assert!(
+        session.autonomous_completion_paused().await,
+        "uncollected child work must retain the existing shutdown pause behavior"
+    );
+
+    let (session, _turn_context, _rx_event) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| config.rencrow_autonomous_completion = true,
+    )
+    .await;
+    let completed =
+        serde_json::from_value::<codex_history::task_context::CompletionState>(serde_json::json!({
+            "contract_revision": 1,
+            "paused": false,
+            "conditions": [{
+                "id": "AC-1", "revision": 1, "result": "requested behavior works",
+                "scope": "test", "verification": "host check passed",
+                "acceptance_criteria": "the host check succeeds", "status": "satisfied"
+            }],
+            "units": [{"id": "unit-1", "purpose": "complete behavior", "status": "done"}],
+            "blocker": null
+        }))
+        .expect("completed host contract fixture");
+    {
+        let mut state = session.state.lock().await;
+        state.rencrow_completion_state = Some(("root".into(), completed));
+        state.active_task_scope = Some(crate::state::ActiveTaskScope {
+            root_task_id: "root".into(),
+            task_id: "unit-1".into(),
+            task_revision: 1,
+            begin_call_id: "begin-1".into(),
+            start_history_cursor: 0,
+        });
+    }
+
+    handlers::shutdown_session_runtime(&session).await;
+
+    assert!(
+        !session.autonomous_completion_paused().await,
+        "a logical active scope alone must not pause idle shutdown"
+    );
+    assert_eq!(
+        session
+            .active_task_scope()
+            .await
+            .expect("active scope retained")
+            .task_id,
+        "unit-1"
+    );
+
+    let (session, _turn_context, _rx_event) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |_| {},
+    )
+    .await;
+    let completed =
+        serde_json::from_value::<codex_history::task_context::CompletionState>(serde_json::json!({
+            "contract_revision": 1,
+            "paused": false,
+            "conditions": [{
+                "id": "AC-1", "revision": 1, "result": "requested behavior works",
+                "scope": "test", "verification": "host check passed",
+                "acceptance_criteria": "the host check succeeds", "status": "satisfied"
+            }],
+            "units": [{"id": "unit-1", "purpose": "complete behavior", "status": "done"}],
+            "blocker": null
+        }))
+        .expect("completed host contract fixture");
+    session.state.lock().await.rencrow_completion_state = Some(("root".into(), completed));
+
+    handlers::shutdown_session_runtime(&session).await;
+
+    assert!(
+        session.autonomous_completion_paused().await,
+        "autonomous completion OFF must preserve the legacy shutdown pause behavior"
+    );
+
+    let (session, _turn_context, _rx_event) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| config.rencrow_autonomous_completion = true,
+    )
+    .await;
+    let completed =
+        serde_json::from_value::<codex_history::task_context::CompletionState>(serde_json::json!({
+            "contract_revision": 1,
+            "paused": false,
+            "conditions": [{
+                "id": "AC-1", "revision": 1, "result": "requested behavior works",
+                "scope": "test", "verification": "host check passed",
+                "acceptance_criteria": "the host check succeeds", "status": "satisfied"
+            }],
+            "units": [{"id": "unit-1", "purpose": "complete behavior", "status": "done"}],
+            "blocker": null
+        }))
+        .expect("completed host contract fixture");
+    session.state.lock().await.rencrow_completion_state = Some(("root".into(), completed));
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+
+    handlers::shutdown_session_runtime(&session).await;
+
+    assert!(
+        session.autonomous_completion_paused().await,
+        "shutdown with an active turn must preserve the existing pause behavior"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn explicit_interrupt_still_pauses_a_completed_autonomous_contract() {
+    let (session, _turn_context, _rx_event) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| config.rencrow_autonomous_completion = true,
+    )
+    .await;
+    let completed =
+        serde_json::from_value::<codex_history::task_context::CompletionState>(serde_json::json!({
+            "contract_revision": 1,
+            "paused": false,
+            "conditions": [{
+                "id": "AC-1", "revision": 1, "result": "requested behavior works",
+                "scope": "test", "verification": "host check passed",
+                "acceptance_criteria": "the host check succeeds", "status": "satisfied"
+            }],
+            "units": [{"id": "unit-1", "purpose": "complete behavior", "status": "done"}],
+            "blocker": null
+        }))
+        .expect("completed host contract fixture");
+    session.state.lock().await.rencrow_completion_state = Some(("root".into(), completed));
+
+    session.interrupt_task().await;
+
+    assert!(
+        session.autonomous_completion_paused().await,
+        "an explicit user interrupt must continue to pause completion"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn idle_shutdown_stops_and_joins_completion_recovery_before_late_persist() {
+    let (session, _turn_context, _rx_event) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| config.rencrow_autonomous_completion = true,
+    )
+    .await;
+    let open =
+        serde_json::from_value::<codex_history::task_context::CompletionState>(serde_json::json!({
+            "contract_revision": 1,
+            "paused": false,
+            "conditions": [{
+                "id": "AC-1", "revision": 1, "result": "requested behavior works",
+                "scope": "test", "verification": "host check passed",
+                "acceptance_criteria": "the host check succeeds", "status": "open"
+            }],
+            "units": [{"id": "unit-1", "purpose": "complete behavior", "status": "planned"}],
+            "blocker": null
+        }))
+        .expect("open host contract fixture");
+    session.state.lock().await.rencrow_completion_state = Some(("root".into(), open));
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+    let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel();
+    let observer_session = Arc::clone(&session);
+    let observer = tokio::spawn(async move {
+        let _ = started_tx.send(());
+        if continue_rx.await.is_ok() {
+            observer_session
+                .note_autonomous_completion_unit_accepted()
+                .await;
+            let _ = finished_tx.send(());
+        }
+    });
+    assert!(
+        session
+            .install_completion_recovery_task(tokio_util::task::AbortOnDropHandle::new(observer))
+            .await
+    );
+    started_rx
+        .await
+        .expect("observer reached its in-flight wait");
+
+    handlers::shutdown_session_runtime(&session).await;
+
+    if continue_tx.send(()).is_ok() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut finished_rx).await;
+    }
+    assert!(
+        session
+            .state
+            .lock()
+            .await
+            .rencrow_completion_recovery_task
+            .is_none(),
+        "shutdown must take ownership of the completion recovery observer"
+    );
+    assert!(
+        matches!(
+            finished_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ),
+        "shutdown must abort and join the observer before returning"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
     let (mut session, _turn_context) = make_session_and_context().await;
     let store = Arc::new(codex_thread_store::InMemoryThreadStore::default());
@@ -8449,6 +9246,33 @@ where
         dynamic_tools,
         codex_home.path(),
         configure_config,
+        None,
+    )
+    .await
+}
+
+/// Builds a test session with an explicitly configured local filesystem helper.
+/// Ordinary test sessions keep using `EnvironmentManager::default_for_tests`.
+pub(crate) async fn make_session_and_context_with_auth_and_config_and_rx_and_runtime_paths<F>(
+    auth: CodexAuth,
+    dynamic_tools: Vec<DynamicToolSpec>,
+    configure_config: F,
+    runtime_paths: codex_exec_server::ExecServerRuntimePaths,
+) -> (
+    Arc<Session>,
+    Arc<TurnContext>,
+    async_channel::Receiver<Event>,
+)
+where
+    F: FnOnce(&mut Config),
+{
+    let codex_home = tempfile::tempdir().expect("create temp dir");
+    make_session_and_context_with_auth_config_home_and_rx(
+        auth,
+        dynamic_tools,
+        codex_home.path(),
+        configure_config,
+        Some(runtime_paths),
     )
     .await
 }
@@ -8458,6 +9282,7 @@ async fn make_session_and_context_with_auth_config_home_and_rx<F>(
     dynamic_tools: Vec<DynamicToolSpec>,
     codex_home: &Path,
     configure_config: F,
+    runtime_paths: Option<codex_exec_server::ExecServerRuntimePaths>,
 ) -> (
     Arc<Session>,
     Arc<TurnContext>,
@@ -8466,13 +9291,54 @@ async fn make_session_and_context_with_auth_config_home_and_rx<F>(
 where
     F: FnOnce(&mut Config),
 {
-    let (tx_event, rx_event) = async_channel::unbounded();
     let mut config = build_test_config(codex_home).await;
     configure_config(&mut config);
+    make_session_and_context_with_config_and_auth_home_and_rx(
+        auth,
+        dynamic_tools,
+        config,
+        codex_home.to_path_buf(),
+        runtime_paths,
+    )
+    .await
+}
+
+pub(crate) async fn make_session_and_context_with_config_and_rx(
+    auth: CodexAuth,
+    dynamic_tools: Vec<DynamicToolSpec>,
+    config: Config,
+) -> (
+    Arc<Session>,
+    Arc<TurnContext>,
+    async_channel::Receiver<Event>,
+) {
+    let codex_home = config.codex_home.to_path_buf();
+    make_session_and_context_with_config_and_auth_home_and_rx(
+        auth,
+        dynamic_tools,
+        config,
+        codex_home,
+        None,
+    )
+    .await
+}
+
+async fn make_session_and_context_with_config_and_auth_home_and_rx(
+    auth: CodexAuth,
+    dynamic_tools: Vec<DynamicToolSpec>,
+    config: Config,
+    auth_home: PathBuf,
+    runtime_paths: Option<codex_exec_server::ExecServerRuntimePaths>,
+) -> (
+    Arc<Session>,
+    Arc<TurnContext>,
+    async_channel::Receiver<Event>,
+) {
+    let (tx_event, rx_event) = async_channel::unbounded();
     let state_db = None;
     let config = Arc::new(config);
     let thread_id = ThreadId::default();
-    let auth_manager = AuthManager::from_auth_for_testing_with_home(auth, codex_home.to_path_buf());
+    let auth_manager = AuthManager::from_auth_for_testing_with_home(auth, auth_home);
     let models_manager = models_manager_with_provider(
         config.codex_home.to_path_buf(),
         auth_manager.clone(),
@@ -8552,8 +9418,12 @@ where
         &session_configuration.session_source,
     );
     let (environment_manager, resolved_turn_environments) =
-        resolved_environments_for_configuration(&session_configuration, &default_environments)
-            .await;
+        resolved_environments_for_configuration(
+            &session_configuration,
+            &default_environments,
+            runtime_paths,
+        )
+        .await;
     let turn_environments = Arc::new(ThreadEnvironments::new(
         environment_manager,
         default_user_shell(),
@@ -8686,6 +9556,7 @@ where
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
         agent_status: agent_status_tx,
+        child_monitor: Mutex::new(crate::agent::child_monitor::ChildMonitor::default()),
         state: Mutex::new(state),
         thread_settings_persistence: Semaphore::new(/*permits*/ 1),
         managed_network_proxy_refresh_lock: Semaphore::new(/*permits*/ 1),
@@ -12233,6 +13104,7 @@ async fn tool_calls_reopen_mailbox_delivery_for_current_turn() {
         turn_store: Arc::new(codex_extension_api::ExtensionData::new(tc.sub_id.clone())),
         tool_runtime: test_tool_runtime(Arc::clone(&sess), Arc::clone(&tc)),
         cancellation_token: CancellationToken::new(),
+        response_terminal_state: crate::stream_events_utils::ResponseTerminalState::Confirmed,
     };
 
     let output = handle_output_item_done(&mut ctx, item, /*previously_active_item*/ None)

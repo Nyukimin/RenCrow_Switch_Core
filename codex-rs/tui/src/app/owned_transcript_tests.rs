@@ -1,5 +1,8 @@
 //! Owned transcript integration preserves composer spacing/input, prompt editing, and gestures.
 
+// Modified by RenCrow Switch Core, 2026-11-16.
+
+use super::agent_message_consolidation::AgentMessageSource;
 use super::*;
 use crate::app::tests::make_test_app_with_channels;
 use crate::app_command::AppCommand;
@@ -102,7 +105,10 @@ async fn list_spacing_completion_preserves_the_scrolled_reader() -> Result<()> {
     assert!(buffer_text(&before).contains("- c"));
     app.handle_consolidate_agent_message(
         &mut tui,
-        "- First item wraps onto a second row\n- b\n- c".into(),
+        AgentMessageSource {
+            markdown: "- First item wraps onto a second row\n- b\n- c".into(),
+            item: None,
+        },
         app.config.cwd.to_path_buf(),
         /*inline_visualization_context*/ None,
         ConsolidationScrollbackReflow::Required,
@@ -246,13 +252,17 @@ async fn owned_transcript_reserves_a_row_above_the_composer() -> Result<()> {
                 "{label}",
             );
         } else {
-            assert!(
-                buffer_text(buffer)
-                    .lines()
-                    .nth(usize::from(gap.y))
-                    .unwrap()
-                    .contains("Back to bottom")
-            );
+            let gap_line = buffer
+                .content()
+                .chunks(usize::from(buffer.area.width))
+                .nth(usize::from(gap.y))
+                .map(|row| {
+                    row.iter()
+                        .map(ratatui::buffer::Cell::symbol)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            assert!(gap_line.contains("Back to bottom"), "{label}: {gap_line:?}");
         }
         let rendered = normalize_snapshot_paths(buffer_text(buffer));
         snapshots.push(format!("{label}\n{rendered}"));

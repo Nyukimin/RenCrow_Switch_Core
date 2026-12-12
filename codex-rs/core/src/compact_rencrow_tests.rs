@@ -1,51 +1,88 @@
+// Modified by RenCrow Switch Core, 2026-11-21.
 use super::*;
 use crate::responses_metadata::CompactionTurnMetadata;
+use crate::session::tests::attach_thread_persistence;
 use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
 use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
+use codex_history::CodexHarnessMetadata;
+use codex_history::compaction_candidate::CandidateInput;
+use codex_history::compaction_candidate::CandidateRecord;
+use codex_history::compaction_candidate::Origin;
 use codex_history::compaction_pipeline::PLAN_PROMPT;
 use codex_history::compaction_plan::ByteRange;
 use codex_history::compaction_plan::DerivedResult;
 use codex_history::compaction_plan::SourceRef;
+use codex_history::compaction_preprocess::InstructionPruning;
+use codex_history::compaction_preprocess::collect_instruction_candidates;
+use codex_history::compaction_selection_wire::SelectionRequest;
 use codex_login::CodexAuth;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_protocol::items::TurnItem;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::InternalChatMessageMetadataPassthrough;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
+use codex_protocol::protocol::EventMsg;
+use codex_rollout::InitialHistory;
+use codex_rollout::RolloutItem;
+use codex_rollout::RolloutRecorder;
 use core_test_support::responses;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
+use serde_json::Value;
+use serde_json::json;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-const SNAPSHOT_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const PRESENTATION_HASH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+fn selection_input() -> CandidateInput {
+    CandidateInput {
+        version: 1,
+        binding: "test-selection".into(),
+        records: [("human-a", "Old route."), ("human-b", "Use the new route.")]
+            .into_iter()
+            .map(|(id, text)| CandidateRecord {
+                id: id.into(),
+                origin: Origin::Human,
+                intake_ref: Some(format!("intake/{id}")),
+                scope: "thread".into(),
+                role: "user".into(),
+                text: text.into(),
+                protected: vec![],
+                execution_evidence: false,
+                opaque: None,
+            })
+            .collect(),
+        current_context: vec![],
+        prior_invalidations: vec![],
+    }
+}
 
 fn payload_with_two_candidates() -> Value {
-    json!({
-        "schema_version": 1,
-        "snapshot_hash": SNAPSHOT_HASH,
-        "presentation_hash": PRESENTATION_HASH,
-        "sources": [
-            {"id":"human-a","origin":"human","role":"user","text":"Old route.","protected":[],"has_opaque":false,"candidate":true},
-            {"id":"human-b","origin":"human","role":"user","text":"Old deploy step.","protected":[],"has_opaque":false,"candidate":true}
-        ],
-        "completion_links": [
-            {"instruction_id":"human-a","call_source_id":"call-a","output_source_id":"output-a","tool_call_id":"tool-a","call_text":"run old route","output_text":"Old route was checked.","terminal_status":"completed","terminal_exit_code":0,"candidate_only":true},
-            {"instruction_id":"human-b","call_source_id":"call-b","output_source_id":"output-b","tool_call_id":"tool-b","call_text":"run old deploy","output_text":"Deploy is waiting on approval.","terminal_status":"failed","terminal_exit_code":1,"candidate_only":true}
-        ]
-    })
+    collect_instruction_candidates(&selection_input(), &InstructionPruning::default(), &[])
+        .unwrap()
+        .unwrap()
+}
+
+fn fixture_request() -> SelectionRequest {
+    SelectionRequest::new(&selection_input(), &payload_with_two_candidates()).unwrap()
 }
 
 fn proposed_plan_json() -> String {
-    json!({"operations":[{
-        "action":"drop_superseded",
-        "source":"human-a",
-        "correction":"human-b",
-        "correction_text":"Use the new route."
-    }]})
-    .to_string()
+    let request = fixture_request();
+    let passages = request.data()["passages"].as_array().unwrap();
+    let id = |source: &str| {
+        passages
+            .iter()
+            .find(|p| p["source"] == source && p["whole"] == true)
+            .unwrap()["id"]
+            .clone()
+    };
+    json!({"operations":[{"action":"drop_superseded","source":id("human-a"),"correction":id("human-b")}]}).to_string()
 }
 
 fn compaction_metadata(phase: CompactionPhase) -> CompactionTurnMetadata {
@@ -87,7 +124,7 @@ async fn serialized_history(session: &Session) -> Value {
 #[tokio::test]
 async fn v2_selection_skips_request_when_candidates_are_absent() {
     let server = responses::start_mock_server().await;
-    let (session, turn) = test_context(server.uri().to_string(), true).await;
+    let (_session, _turn) = test_context(server.uri().to_string(), true).await;
     let mock = responses::mount_sse_once(
         &server,
         responses::sse(vec![
@@ -96,44 +133,114 @@ async fn v2_selection_skips_request_when_candidates_are_absent() {
         ]),
     )
     .await;
-    let cancellation = CancellationToken::new();
-
-    let result = select_obsolete_instructions(
-        &session,
-        &turn,
-        compaction_metadata(CompactionPhase::MidTurn),
-        None,
-        &mut Vec::new(),
-        &cancellation,
-    )
-    .await
-    .unwrap();
-
+    let result = selection_request(&selection_input(), None).unwrap();
     assert!(result.is_none());
-    assert!(mock.requests().is_empty());
-
     let mut protected = payload_with_two_candidates();
     for source in protected["sources"].as_array_mut().unwrap() {
         source["candidate"] = Value::Bool(false);
     }
-    let protected_result = select_obsolete_instructions(
-        &session,
-        &turn,
-        compaction_metadata(CompactionPhase::MidTurn),
-        Some(protected),
-        &mut Vec::new(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let protected_result = selection_request(&selection_input(), Some(protected)).unwrap();
     assert!(protected_result.is_none());
     assert!(mock.requests().is_empty());
 }
 
 #[tokio::test]
+async fn native_compaction_start_is_readable_from_rollout_while_model_request_waits() {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let (server, mut completions) = start_streaming_sse_server(vec![vec![
+        StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![responses::ev_assistant_message("pending", "{}")]),
+        },
+        StreamingSseChunk {
+            gate: Some(gate_rx),
+            body: responses::sse(vec![responses::ev_completed("pending-response")]),
+        },
+    ]])
+    .await;
+    let (mut session, turn) = test_context(server.uri().to_string(), true).await;
+    let rollout_path = attach_thread_persistence(
+        Arc::get_mut(&mut session).expect("session has no competing owner"),
+    )
+    .await;
+    session
+        .record_conversation_items(
+            &turn,
+            turn.model_info(),
+            &[
+                responses::user_message_item("Keep this context in the summary."),
+                ResponseItem::Message {
+                    id: None,
+                    role: "assistant".into(),
+                    content: vec![ContentItem::InputText {
+                        text: "old work ".repeat(2_000),
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                },
+            ],
+        )
+        .await;
+    static ACTIVE_TURNS: codex_diagnostics::Gauge =
+        codex_diagnostics::Gauge::new("rencrow_compaction_rollout_test_active_turns");
+    let cancellation = CancellationToken::new();
+    *session.active_turn.lock().await = Some(crate::state::ActiveTurn {
+        task: Some(crate::state::RunningTask {
+            done: Arc::new(tokio::sync::Notify::new()),
+            kind: crate::state::TaskKind::Regular,
+            task: Arc::new(crate::tasks::RegularTask::new()),
+            cancellation_token: cancellation.clone(),
+            handle: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
+                std::future::pending::<()>().await;
+            })),
+            turn_context: Arc::clone(&turn),
+            _agent_execution_guard: None,
+            _diagnostics_guard: ACTIVE_TURNS.track(),
+            _timer: None,
+        }),
+        ..Default::default()
+    });
+
+    let task_session = Arc::clone(&session);
+    let task_turn = Arc::clone(&turn);
+    let task = tokio::spawn(async move {
+        run(
+            task_session,
+            task_turn,
+            crate::compact::InitialContextInjection::DoNotInject,
+            compaction_metadata(CompactionPhase::MidTurn),
+            None,
+        )
+        .await
+    });
+    server.wait_for_request_count(1).await;
+    assert!(matches!(
+        completions[0].try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    let InitialHistory::Resumed(resumed) = RolloutRecorder::get_rollout_history(&rollout_path)
+        .await
+        .expect("read canonical rollout while the model request is pending")
+    else {
+        panic!("attached live thread should have a resumable rollout");
+    };
+    assert!(resumed.history.iter().any(|item| matches!(
+        item,
+        RolloutItem::EventMsg(EventMsg::ItemStarted(event))
+            if matches!(&event.item, TurnItem::ContextCompaction(_))
+    )));
+
+    cancellation.cancel();
+    assert!(task.await.expect("compaction task should finish").is_err());
+    let _ = gate_tx.send(());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn v2_selection_rejects_missing_or_invalid_presentation_binding_before_request() {
     let server = responses::start_mock_server().await;
-    let (session, turn) = test_context(server.uri().to_string(), true).await;
+    let (_session, _turn) = test_context(server.uri().to_string(), true).await;
     let mock = responses::mount_sse_once(
         &server,
         responses::sse(vec![
@@ -147,16 +254,7 @@ async fn v2_selection_rejects_missing_or_invalid_presentation_binding_before_req
     let mut invalid = payload_with_two_candidates();
     invalid["presentation_hash"] = Value::String("invalid".into());
     for payload in [missing, invalid] {
-        let result = select_obsolete_instructions(
-            &session,
-            &turn,
-            compaction_metadata(CompactionPhase::MidTurn),
-            Some(payload),
-            &mut Vec::new(),
-            &CancellationToken::new(),
-        )
-        .await;
-        assert!(result.is_err());
+        assert!(SelectionRequest::new(&selection_input(), &payload).is_err());
     }
     assert!(mock.requests().is_empty());
 }
@@ -182,17 +280,23 @@ async fn v2_selection_sends_only_candidates_once_and_keeps_host_snapshot_binding
         &session,
         &turn,
         compaction_metadata(CompactionPhase::MidTurn),
-        Some(original.clone()),
+        &SelectionRequest::new(&selection_input(), &original).unwrap(),
         &mut receipts,
         &cancellation,
     )
     .await
-    .unwrap()
     .unwrap();
 
-    assert_eq!(selected.snapshot_hash(), SNAPSHOT_HASH);
-    assert_eq!(selected.presentation_hash(), PRESENTATION_HASH);
-    assert_eq!(selected.proposed().operations.len(), 1);
+    let admitted = fixture_request()
+        .apply(
+            &selection_input(),
+            &InstructionPruning::default(),
+            &[],
+            &selected,
+        )
+        .unwrap();
+    assert_eq!(admitted.rejected, 0);
+    assert_eq!(admitted.application.pruning.applied.len(), 1);
     assert_eq!(
         receipts
             .iter()
@@ -221,8 +325,10 @@ async fn v2_selection_sends_only_candidates_once_and_keeps_host_snapshot_binding
     assert!(submitted.get("presentation_hash").is_none());
     assert!(submitted.get("current_context").is_none());
     let developer_text = request.message_input_texts("developer").join("");
-    assert!(developer_text.contains("exact unique"));
-    assert!(developer_text.contains("correction_text"));
+    assert!(developer_text.contains("opaque passage IDs"));
+    assert!(!developer_text.contains("correction_text"));
+    assert_eq!(body["text"]["format"]["type"], "json_schema");
+    assert_eq!(body["text"]["format"]["strict"], true);
     assert!(developer_text.contains("evidence"));
     assert!(developer_text.contains("output_source_id"));
     assert!(developer_text.contains("{\"operations\":"));
@@ -252,19 +358,30 @@ async fn assert_selection_rejected(events: Vec<Value>) {
         &session,
         &turn,
         compaction_metadata(CompactionPhase::PreTurn),
-        Some(payload_with_two_candidates()),
+        &fixture_request(),
         &mut Vec::new(),
         &CancellationToken::new(),
     )
     .await;
 
-    assert!(result.is_err());
+    match result {
+        Err(_) => {}
+        Ok(text) => {
+            let result = fixture_request().apply(
+                &selection_input(),
+                &InstructionPruning::default(),
+                &[],
+                &text,
+            );
+            assert!(result.is_err() || result.is_ok_and(|report| report.rejected > 0));
+        }
+    }
     assert_eq!(serialized_history(&session).await, before);
     assert_eq!(mock.requests().len(), 1);
 }
 
 #[tokio::test]
-async fn v2_selection_rejects_bad_json_missing_correction_text_and_tool_output() {
+async fn v2_selection_rejects_bad_json_unverified_ids_and_tool_output() {
     assert_selection_rejected(vec![
         responses::ev_assistant_message("bad-json", "not json"),
         responses::ev_completed("bad-json-response"),
@@ -342,7 +459,7 @@ async fn v2_selection_stream_failure_after_output_done_does_not_change_history()
         &session,
         &turn,
         compaction_metadata(CompactionPhase::PreTurn),
-        Some(payload_with_two_candidates()),
+        &fixture_request(),
         &mut Vec::new(),
         &CancellationToken::new(),
     )
@@ -386,7 +503,7 @@ async fn v2_selection_cancel_after_output_done_does_not_change_history() {
             &task_session,
             &task_turn,
             compaction_metadata(CompactionPhase::PreTurn),
-            Some(payload_with_two_candidates()),
+            &fixture_request(),
             &mut Vec::new(),
             &task_cancel,
         )
@@ -542,6 +659,134 @@ async fn v2_summary_request_normalizes_history_and_records_one_typed_receipt() {
     let developer_text = request.message_input_texts("developer").join("");
     assert!(developer_text.contains("authoritative exact text"));
     assert!(developer_text.contains("observation:\"<call_id>\""));
+}
+
+#[tokio::test]
+async fn v2_turn_prefix_summary_does_not_inherit_turn_output_schema() {
+    let server = responses::start_mock_server().await;
+    let (session, mut turn) = test_context(server.uri().to_string(), true).await;
+    Arc::get_mut(&mut turn).unwrap().final_output_json_schema =
+        Some(json!({"type":"object","properties":{"answer":{"type":"string"}}}));
+    let step_context = StepContext::for_test(Arc::clone(&turn));
+    let mock = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_assistant_message("summary", "Plain summary text."),
+            responses::ev_completed("turn-prefix-summary"),
+        ]),
+    )
+    .await;
+
+    model_request::request_compaction_summary(
+        &session,
+        &turn,
+        compaction_metadata(CompactionPhase::MidTurn),
+        Vec::new(),
+        &[],
+        Some(model_request::TurnPrefix {
+            step_context: &step_context,
+            input: vec![responses::user_message_item("Earlier turn context.")],
+            citations: Vec::new(),
+            hidden_observations: Vec::new(),
+        }),
+        &mut Vec::new(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let body = mock.single_request().body_json();
+    assert!(body["text"]["format"].is_null());
+}
+
+#[tokio::test]
+async fn v2_mid_turn_normal_summary_prefix_drops_stale_completion_continuations() {
+    let server = responses::start_mock_server().await;
+    let (session, turn) = test_context(server.uri().to_string(), true).await;
+    let mock = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_assistant_message("summary", "Continue from the current state."),
+            responses::ev_completed("turn-prefix-stale-continue"),
+        ]),
+    )
+    .await;
+    let step_context = StepContext::for_test(Arc::clone(&turn));
+    let continue_item = |text: &str| {
+        let mut envelope = ResponseItemEnvelope::new(ResponseItem::Message {
+            id: None,
+            role: "developer".into(),
+            content: vec![ContentItem::InputText { text: text.into() }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: Some(
+                InternalChatMessageMetadataPassthrough {
+                    content_item_kinds: Some(vec![ContentItemKind(
+                        "rencrow.autonomous_completion_continue".into(),
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        });
+        envelope.metadata = Some(CodexHarnessMetadata::default());
+        envelope
+    };
+    let stale_continue = "stale completion continue: inspect old status";
+    let latest_continue = "latest completion continue: implement the fix";
+    session
+        .record_annotated_conversation_items(
+            &turn,
+            turn.model_info().as_ref(),
+            vec![
+                ResponseItemEnvelope::new(responses::user_message_item("continue the task")),
+                ResponseItemEnvelope::new(ResponseItem::Message {
+                    id: None,
+                    role: "assistant".into(),
+                    content: vec![ContentItem::InputText {
+                        text: "old work ".repeat(2_000),
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                }),
+                continue_item(stale_continue),
+                continue_item(latest_continue),
+            ],
+        )
+        .await;
+
+    let snapshot = session.clone_history().await;
+    let source_thread = session.thread_id();
+    let active_call_ids = std::collections::HashSet::new();
+    let settings = session.thread_settings_snapshot().await;
+    let prepared = super::stages::prepare_v2(
+        &session,
+        &turn,
+        &snapshot,
+        &[],
+        &source_thread,
+        &active_call_ids,
+        "mid-turn-stale-continuation-history",
+        &settings,
+        Vec::new(),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("actual V2 preparation failed: {}", error.into_error()));
+
+    super::stages::normal_candidate(
+        &session,
+        &turn,
+        compaction_metadata(CompactionPhase::MidTurn),
+        &CancellationToken::new(),
+        &snapshot,
+        &prepared,
+        Some(&step_context),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("actual Normal candidate failed: {}", error.into_error()));
+
+    let request = mock.single_request();
+    let developer_text = request.message_input_texts("developer").join("\n");
+    assert!(!developer_text.contains(stale_continue));
+    assert!(developer_text.contains(latest_continue));
 }
 
 #[test]

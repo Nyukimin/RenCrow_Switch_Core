@@ -93,6 +93,18 @@ pub enum CodexErrorDetails {
     /// The Session loop treats this as a transient error and will automatically retry the turn.
     #[error("stream disconnected before completion: {0}")]
     Stream(String),
+    #[error("{diagnostic_code}: response {response_id:?} incomplete ({reason})")]
+    IncompleteResponse {
+        diagnostic_code: String,
+        response_id: Option<String>,
+        reason: String,
+        token_usage: Option<crate::protocol::TokenUsage>,
+    },
+    #[error("response protocol failure for {response_id:?}: {reason}")]
+    ResponseProtocolFailure {
+        response_id: Option<String>,
+        reason: String,
+    },
     /// A retryable upstream rate limit received inside the response stream.
     #[error("rate limit exceeded: {0}")]
     RateLimitExceeded(String),
@@ -402,7 +414,9 @@ impl CodexErr {
             | CodexErrorDetails::ServerOverloaded
             | CodexErrorDetails::CyberPolicy { .. }
             | CodexErrorDetails::BioPolicy { .. }
-            | CodexErrorDetails::MisalignmentPolicyViolation { .. } => None,
+            | CodexErrorDetails::MisalignmentPolicyViolation { .. }
+            | CodexErrorDetails::IncompleteResponse { .. }
+            | CodexErrorDetails::ResponseProtocolFailure { .. } => None,
             CodexErrorDetails::Stream(..)
             | CodexErrorDetails::RateLimitExceeded(_)
             | CodexErrorDetails::Timeout
@@ -479,7 +493,14 @@ impl CodexErr {
     }
 
     pub fn to_error_event(&self, message_prefix: Option<String>) -> ErrorEvent {
-        let error_message = self.to_string();
+        let error_message = match self.details() {
+            CodexErrorDetails::IncompleteResponse { reason, .. } if reason == "content_filter" => {
+                format!(
+                    "stream disconnected before completion: Incomplete response returned, reason: {reason}"
+                )
+            }
+            _ => self.to_string(),
+        };
         let message: String = match message_prefix {
             Some(prefix) => format!("{prefix}: {error_message}"),
             None => error_message,

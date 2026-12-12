@@ -1,4 +1,17 @@
+// Modified by RenCrow Switch Core, 2026-11-27: gate local-writer takeover with durable host proof.
+// Modified by RenCrow Switch Core, 2026-11-24: explain exact review revalidation condition scope.
+// Modified by RenCrow Switch Core, 2026-11-21: resolve exact accepted revision evidence across update and restore.
+// Modified by RenCrow Switch Core, 2026-11-20: separate caller and host checkpoint budgets.
 // Modified by RenCrow Switch Core, 2026-09-22: handle durable compaction markers; 2026-09-28: role tool allowlist.
+// Modified 2026-11-19: validate retry bindings against the host plan-review history.
+#[cfg(test)]
+pub(crate) fn trace_native_patch_wait(stage: &str) {
+    if std::env::var_os("CODEX_NATIVE_PATCH_WAIT_TRACE").is_some() {
+        tracing::debug!(stage, "native-patch-wait-stage");
+    }
+}
+
+use super::completion_review::completion_unit_obligation_is_satisfied;
 use super::input_queue::InputQueue;
 use super::mcp_refresh::McpRefresh;
 use super::step_context::StepContext;
@@ -7,6 +20,7 @@ use super::step_settings::StepSettings;
 use super::step_settings::StepSettingsConstraints;
 use super::step_settings::StepSettingsUpdate;
 use super::*;
+use crate::agent::child_monitor::ChildMonitor;
 use crate::agents_md_manager::AgentsMdManager;
 use crate::agents_md_manager::SessionInstructions;
 use crate::config::ConstraintError;
@@ -53,6 +67,20 @@ use tokio::sync::Semaphore;
 type McpToolApprovalMetadataMap =
     HashMap<(String, String), std::sync::Weak<(Option<McpInvocation>, McpToolApprovalMetadata)>>;
 
+enum CommonHarnessHostAuthority<'a> {
+    CurrentRuntime,
+    VerifiedTakeover(&'a CommonHarnessTakeoverAuthority),
+}
+
+struct CommonHarnessTakeoverAuthority {
+    previous_owner_id: String,
+    previous_owner_epoch: u64,
+    fence: codex_history::task_context::StateFenceV1,
+    new_owner_id: String,
+    new_owner_epoch: u64,
+    proof_ref: String,
+}
+
 /// Context for an initialized model agent
 ///
 /// A session has at most 1 running task at a time, and can be interrupted by user input.
@@ -61,6 +89,7 @@ pub(crate) struct Session {
     pub(crate) installation_id: String,
     pub(super) tx_event: Sender<Event>,
     pub(super) agent_status: watch::Sender<AgentStatus>,
+    pub(super) child_monitor: Mutex<ChildMonitor>,
     pub(super) state: Mutex<SessionState>,
     /// Orders accepted settings commits and their persisted events with compaction checkpoints.
     /// Keep this separate from `state` so storage I/O does not block runtime state access.
@@ -677,7 +706,3535 @@ async fn warm_plugins_and_skills_for_session_init(
         .clone()
 }
 
+fn canonicalize_completion_evidence(
+    value: &mut serde_json::Value,
+    completed: &std::collections::BTreeMap<
+        String,
+        codex_history::task_context::AcceptedTaskReceipt,
+    >,
+    accepted_history: &[codex_history::task_context::AcceptedTaskEvidenceReceipt],
+) -> Result<(), String> {
+    match value {
+        serde_json::Value::Object(object) => {
+            if object.contains_key("task_id") && object.contains_key("task_revision") {
+                let task_id = object
+                    .get("task_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "completion evidence task_id must be a string".to_string())?;
+                let revision = object
+                    .get("task_revision")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        "completion evidence task_revision must be a positive integer".to_string()
+                    })?;
+                let artifact_ref = object
+                    .get("artifact_ref")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let verification_ref = object
+                    .get("verification_ref")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let evidence = codex_history::task_context::CompletionEvidenceRef {
+                    task_id: task_id.to_owned(),
+                    task_revision: revision,
+                    artifact_ref: artifact_ref.to_owned(),
+                    verification_ref: verification_ref.to_owned(),
+                };
+                match codex_history::task_context::resolve_accepted_task_evidence(
+                    &evidence,
+                    completed,
+                    accepted_history,
+                ) {
+                    Some(
+                        codex_history::task_context::AcceptedTaskEvidenceResolution::Current(_)
+                        | codex_history::task_context::AcceptedTaskEvidenceResolution::Historical(
+                            _,
+                        ),
+                    ) => {}
+                    Some(
+                        codex_history::task_context::AcceptedTaskEvidenceResolution::CurrentRevision(
+                            receipt,
+                        ),
+                    ) => {
+                        object.insert(
+                            "artifact_ref".into(),
+                            serde_json::Value::String(receipt.artifact_ref.clone()),
+                        );
+                        object.insert(
+                            "verification_ref".into(),
+                            serde_json::Value::String(receipt.verification_ref.clone()),
+                        );
+                    }
+                    None => {
+                        return Err(format!(
+                            "no accepted host receipt matches completion evidence {task_id}@{revision}"
+                        ));
+                    }
+                }
+            }
+            for child in object.values_mut() {
+                canonicalize_completion_evidence(child, completed, accepted_history)?;
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                canonicalize_completion_evidence(child, completed, accepted_history)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn canonicalize_completion_state_evidence(
+    value: &mut serde_json::Value,
+    completed: &std::collections::BTreeMap<
+        String,
+        codex_history::task_context::AcceptedTaskReceipt,
+    >,
+    accepted_history: &[codex_history::task_context::AcceptedTaskEvidenceReceipt],
+) -> Result<(), String> {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "completion state must be an object".to_string())?;
+    if let Some(conditions) = object
+        .get_mut("conditions")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for condition in conditions {
+            if let Some(evidence) = condition.get_mut("evidence") {
+                canonicalize_completion_evidence(evidence, completed, accepted_history)?;
+            }
+        }
+    }
+    if let Some(units) = object
+        .get_mut("units")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for unit in units {
+            for field in ["evidence", "task_refs"] {
+                if let Some(evidence) = unit.get_mut(field) {
+                    canonicalize_completion_evidence(evidence, completed, accepted_history)?;
+                }
+            }
+        }
+    }
+    if let Some(blocker) = object.get_mut("blocker")
+        && let Some(evidence) = blocker.get_mut("evidence")
+    {
+        canonicalize_completion_evidence(evidence, completed, accepted_history)?;
+    }
+    Ok(())
+}
+
+fn collect_completion_evidence(
+    value: &serde_json::Value,
+    output: &mut Vec<(String, u64, String, String)>,
+) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let (
+                Some(task_id),
+                Some(task_revision),
+                Some(artifact_ref),
+                Some(verification_ref),
+            ) = (
+                object.get("task_id").and_then(serde_json::Value::as_str),
+                object
+                    .get("task_revision")
+                    .and_then(serde_json::Value::as_u64),
+                object
+                    .get("artifact_ref")
+                    .and_then(serde_json::Value::as_str),
+                object
+                    .get("verification_ref")
+                    .and_then(serde_json::Value::as_str),
+            ) {
+                output.push((
+                    task_id.to_owned(),
+                    task_revision,
+                    artifact_ref.to_owned(),
+                    verification_ref.to_owned(),
+                ));
+            }
+            for child in object.values() {
+                collect_completion_evidence(child, output);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for child in values {
+                collect_completion_evidence(child, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_fresh_completion_evidence(
+    proposal: &serde_json::Value,
+    previous: Option<&codex_history::task_context::CompletionState>,
+    output: &mut Vec<(String, u64, String, String)>,
+) {
+    let previous_value = previous.and_then(|state| serde_json::to_value(state).ok());
+    let previous_units = previous_value
+        .as_ref()
+        .and_then(|value| value.get("units"))
+        .and_then(serde_json::Value::as_array);
+
+    if let Some(conditions) = proposal
+        .get("conditions")
+        .and_then(serde_json::Value::as_array)
+    {
+        for condition in conditions {
+            if condition.get("status").and_then(serde_json::Value::as_str) == Some("satisfied")
+                && let Some(evidence) = condition.get("evidence")
+            {
+                collect_completion_evidence(evidence, output);
+            }
+        }
+    }
+
+    if let Some(units) = proposal.get("units").and_then(serde_json::Value::as_array) {
+        for unit in units {
+            if unit.get("status").and_then(serde_json::Value::as_str) != Some("done") {
+                continue;
+            }
+            let unit_id = unit.get("id").and_then(serde_json::Value::as_str);
+            let previous_unit = previous_units.and_then(|previous_units| {
+                previous_units.iter().find(|previous_unit| {
+                    previous_unit.get("id").and_then(serde_json::Value::as_str) == unit_id
+                })
+            });
+            let was_done = previous_unit
+                .and_then(|previous_unit| previous_unit.get("status"))
+                .and_then(serde_json::Value::as_str)
+                == Some("done");
+            let mut current_refs = Vec::new();
+            for field in ["evidence", "task_refs"] {
+                if let Some(refs) = unit.get(field) {
+                    collect_completion_evidence(refs, &mut current_refs);
+                }
+            }
+            if !was_done {
+                output.extend(current_refs);
+                continue;
+            }
+            let mut previous_refs = Vec::new();
+            for field in ["evidence", "task_refs"] {
+                if let Some(refs) = previous_unit.and_then(|previous_unit| previous_unit.get(field))
+                {
+                    collect_completion_evidence(refs, &mut previous_refs);
+                }
+            }
+            let previous_refs = previous_refs
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>();
+            output.extend(
+                current_refs
+                    .into_iter()
+                    .filter(|reference| !previous_refs.contains(reference)),
+            );
+        }
+    }
+}
+
+pub(super) fn condition_progress_is_product_progress(
+    had_previous_evidence: bool,
+    previous_was_satisfied: bool,
+    previous_proof_invalidated: bool,
+    previous_artifacts: Option<&std::collections::HashSet<(String, String)>>,
+    current_artifacts: Option<&std::collections::HashSet<(String, String)>>,
+) -> bool {
+    if previous_was_satisfied && !previous_proof_invalidated {
+        return false;
+    }
+    if !had_previous_evidence {
+        return true;
+    }
+    matches!((previous_artifacts, current_artifacts), (Some(previous), Some(current)) if previous != current)
+}
+
+pub(super) fn history_ends_with_completed_turn(items: &[RolloutItem]) -> bool {
+    let mut current_turn_id: Option<&str> = None;
+    let mut completed = false;
+    for item in items {
+        match item {
+            RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => {
+                current_turn_id = Some(event.turn_id.as_str());
+                completed = false;
+            }
+            RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => {
+                completed = current_turn_id == Some(event.turn_id.as_str());
+            }
+            RolloutItem::EventMsg(EventMsg::TurnAborted(_)) => completed = false,
+            _ => {}
+        }
+    }
+    completed
+}
+
 impl Session {
+    pub(crate) async fn set_rencrow_completion_state(
+        &self,
+        root_task_id: String,
+        completion_state: serde_json::Value,
+    ) -> Result<(), String> {
+        codex_history::task_context::validate_completion_state_input_size(&completion_state)?;
+        self.install_rencrow_completion_state(
+            root_task_id,
+            completion_state,
+            /*update_call_id*/ None,
+        )
+        .await
+    }
+
+    pub(crate) async fn set_rencrow_completion_state_with_call_id(
+        &self,
+        root_task_id: String,
+        completion_state: serde_json::Value,
+        update_call_id: Option<String>,
+    ) -> Result<(), String> {
+        codex_history::task_context::validate_completion_state_input_size(&completion_state)?;
+        self.install_rencrow_completion_state(root_task_id, completion_state, update_call_id)
+            .await
+    }
+
+    pub(crate) async fn set_accepted_rencrow_completion_state(
+        &self,
+        root_task_id: String,
+        completion_state: codex_history::task_context::CompletionState,
+    ) -> Result<(), String> {
+        let encoded = serde_json::to_vec(&completion_state).map_err(|error| error.to_string())?;
+        if encoded.len() > codex_history::task_context::MAX_COMPLETION_CHECKPOINT_BYTES {
+            return Err("host completion state exceeds checkpoint size limit".into());
+        }
+        let completion_state =
+            serde_json::to_value(completion_state).map_err(|error| error.to_string())?;
+        self.install_rencrow_completion_state(
+            root_task_id,
+            completion_state,
+            /*update_call_id*/ None,
+        )
+        .await
+    }
+
+    async fn install_rencrow_completion_state(
+        &self,
+        root_task_id: String,
+        completion_state: serde_json::Value,
+        update_call_id: Option<String>,
+    ) -> Result<(), String> {
+        let review_guard = self.completion_review_owner_guard().await;
+        self.install_rencrow_completion_state_guarded(
+            root_task_id,
+            completion_state,
+            update_call_id,
+            &review_guard,
+        )
+        .await
+    }
+
+    async fn install_rencrow_completion_state_guarded(
+        &self,
+        root_task_id: String,
+        mut completion_state: serde_json::Value,
+        update_call_id: Option<String>,
+        _review_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        trace_native_patch_wait("install:begin");
+        if root_task_id.trim().is_empty() {
+            return Err("completion state requires a root ID".into());
+        }
+        // Invalidation is a host fact, not a model-controlled progress reset.
+        // A stale condition may be reopened after its evidence is removed from the proposal.
+        let previous_contract = self.rencrow_completion_state(&root_task_id).await;
+        let previous_canonical = self.state.lock().await.rencrow_completion_state.clone();
+        let mut previous_snapshot_receipt = self
+            .state
+            .lock()
+            .await
+            .rencrow_completion_last_persisted_snapshot
+            .clone();
+        if previous_canonical
+            .as_ref()
+            .is_some_and(|(active_root, _)| active_root != &root_task_id)
+        {
+            return Err("completion update root does not match the active contract".into());
+        }
+        if previous_canonical.is_some() && previous_contract.is_none() {
+            return Err("existing completion state cannot be safely projected for update".into());
+        }
+        let mut withdrawals = std::collections::HashMap::new();
+        if let Some(previous) = previous_contract.as_ref() {
+            let proposed_units = completion_state
+                .get("units")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "completion update must retain its unit list".to_string())?;
+            for old_unit in previous.units.iter().filter(|unit| {
+                unit.kind == codex_history::task_context::CompletionUnitKind::Review
+                    && unit.status == codex_history::task_context::UnitStatus::Planned
+                    && unit.review_state.as_ref().is_none_or(|review| {
+                        review.active_attempt.is_none()
+                            && review.historical_failure.is_none()
+                            && review.retry_reservation_prior_historical_failure.is_none()
+                            && review.retry_authorization.is_none()
+                            && review.withdrawal.is_none()
+                    })
+                    && unit.review_launch.is_none()
+                    && unit.review_evidence.is_none()
+                    && unit.review_decision_reason.is_none()
+            }) {
+                let Some(proposed) = proposed_units.iter().find(|unit| {
+                    unit.get("id").and_then(serde_json::Value::as_str) == Some(old_unit.id.as_str())
+                }) else {
+                    continue;
+                };
+                if proposed.get("status").and_then(serde_json::Value::as_str) != Some("cancelled") {
+                    continue;
+                }
+                let call_id = update_call_id
+                    .as_deref()
+                    .filter(|call_id| !call_id.trim().is_empty())
+                    .ok_or_else(|| {
+                        "planned review withdrawal requires an explicit host Update call"
+                            .to_string()
+                    })?;
+                let target = proposed.get("review_target");
+                let target_matches = target
+                    .and_then(|target| target.get("task_id"))
+                    .and_then(serde_json::Value::as_str)
+                    == old_unit
+                        .review_target
+                        .as_ref()
+                        .map(|target| target.task_id.as_str())
+                    && target
+                        .and_then(|target| target.get("task_revision"))
+                        .and_then(serde_json::Value::as_u64)
+                        == old_unit
+                            .review_target
+                            .as_ref()
+                            .map(|target| target.task_revision);
+                let condition_refs = serde_json::to_value(&old_unit.condition_refs)
+                    .map_err(|error| error.to_string())?;
+                let depends_on = serde_json::to_value(&old_unit.depends_on)
+                    .map_err(|error| error.to_string())?;
+                if proposed.get("kind").and_then(serde_json::Value::as_str) != Some("review")
+                    || !target_matches
+                    || proposed.get("condition_refs") != Some(&condition_refs)
+                    || proposed.get("depends_on") != Some(&depends_on)
+                {
+                    return Err(format!(
+                        "planned review {} can only be cancelled with unchanged target and dependencies",
+                        old_unit.id
+                    ));
+                }
+                let target = old_unit
+                    .review_target
+                    .as_ref()
+                    .ok_or_else(|| "planned review withdrawal has no target".to_string())?;
+                let review_state = codex_history::task_context::CompletionReviewState {
+                    version: 1,
+                    obligation_unit_id: old_unit.id.clone(),
+                    active_attempt: None,
+                    historical_failure: None,
+                    retry_reservation_prior_historical_failure: None,
+                    previous_attempt_ref: old_unit
+                        .review_state
+                        .as_ref()
+                        .and_then(|review| review.previous_attempt_ref.clone()),
+                    retry_authorization: None,
+                    withdrawal: Some(
+                        codex_history::task_context::CompletionReviewWithdrawal {
+                            source: codex_history::task_context::CompletionReviewWithdrawalSource::HostUpdate {
+                                update_call_id: call_id.to_string(),
+                                prior_status: codex_history::task_context::UnitStatus::Planned,
+                            },
+                            reason: "Explicitly cancelled by the host-authorized completion Update.".into(),
+                            target_task_id: target.task_id.clone(),
+                            target_task_revision: target.task_revision,
+                            condition_refs: old_unit.condition_refs.clone(),
+                            depends_on: old_unit.depends_on.clone(),
+                        },
+                    ),
+                    revalidation: old_unit
+                        .review_state
+                        .as_ref()
+                        .and_then(|review| review.revalidation.clone()),
+                };
+                withdrawals.insert(old_unit.id.clone(), review_state);
+            }
+        }
+        // Review evidence is host-collected from the reviewer child lifecycle. Never
+        // accept a model-supplied replacement or deletion of that binding.
+        if let Some(previous) = previous_contract.as_ref() {
+            let proposed_units = completion_state
+                .get("units")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    "completion update must retain host-bound review units".to_string()
+                })?;
+            for old_unit in previous
+                .units
+                .iter()
+                .filter(|unit| unit.kind == codex_history::task_context::CompletionUnitKind::Review)
+            {
+                let proposed = proposed_units.iter().find(|unit| {
+                    unit.get("id").and_then(serde_json::Value::as_str) == Some(old_unit.id.as_str())
+                });
+                let Some(proposed) = proposed else {
+                    return Err(format!(
+                        "completion update cannot remove unresolved review unit {}",
+                        old_unit.id
+                    ));
+                };
+                let target = proposed.get("review_target");
+                let condition_refs = serde_json::to_value(&old_unit.condition_refs)
+                    .map_err(|error| error.to_string())?;
+                let depends_on = serde_json::to_value(&old_unit.depends_on)
+                    .map_err(|error| error.to_string())?;
+                if proposed.get("kind").and_then(serde_json::Value::as_str) != Some("review")
+                    || target
+                        .and_then(|target| target.get("task_id"))
+                        .and_then(serde_json::Value::as_str)
+                        != old_unit
+                            .review_target
+                            .as_ref()
+                            .map(|target| target.task_id.as_str())
+                    || target
+                        .and_then(|target| target.get("task_revision"))
+                        .and_then(serde_json::Value::as_u64)
+                        != old_unit
+                            .review_target
+                            .as_ref()
+                            .map(|target| target.task_revision)
+                    || proposed.get("condition_refs") != Some(&condition_refs)
+                    || proposed.get("depends_on") != Some(&depends_on)
+                {
+                    return Err(format!(
+                        "completion update cannot change the identity, target, or dependencies of review unit {}",
+                        old_unit.id
+                    ));
+                }
+                if old_unit.status == codex_history::task_context::UnitStatus::Done
+                    && proposed.get("status").and_then(serde_json::Value::as_str) != Some("done")
+                {
+                    return Err(format!(
+                        "completion update cannot reopen adopted review unit {}",
+                        old_unit.id
+                    ));
+                }
+            }
+        }
+        if let Some(proposal_units) = completion_state
+            .get_mut("units")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for proposed in proposal_units {
+                let Some(object) = proposed.as_object_mut() else {
+                    continue;
+                };
+                object.remove("review_evidence");
+                object.remove("review_launch");
+                object.remove("review_state");
+                let Some(old_unit) = previous_contract.as_ref().and_then(|old| {
+                    old.units.iter().find(|unit| {
+                        object.get("id").and_then(serde_json::Value::as_str)
+                            == Some(unit.id.as_str())
+                    })
+                }) else {
+                    continue;
+                };
+                if old_unit.kind == codex_history::task_context::CompletionUnitKind::Review {
+                    object.insert(
+                        "review_revalidation_of".into(),
+                        serde_json::to_value(&old_unit.review_revalidation_of)
+                            .map_err(|error| error.to_string())?,
+                    );
+                    object.insert(
+                        "review_target".into(),
+                        serde_json::to_value(&old_unit.review_target)
+                            .map_err(|error| error.to_string())?,
+                    );
+                    object.insert(
+                        "review_decision_reason".into(),
+                        serde_json::to_value(&old_unit.review_decision_reason)
+                            .map_err(|error| error.to_string())?,
+                    );
+                    object.insert(
+                        "status".into(),
+                        serde_json::to_value(old_unit.status).map_err(|error| error.to_string())?,
+                    );
+                }
+                let review_result_collected = old_unit
+                    .review_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.wait_result_ref.is_some());
+                let host_deadline_pending = !review_result_collected
+                    && (old_unit
+                        .review_evidence
+                        .as_ref()
+                        .is_some_and(|evidence| evidence.deadline_unix_ms.is_some())
+                        || old_unit
+                            .review_launch
+                            .as_ref()
+                            .is_some_and(|launch| launch.deadline_unix_ms.is_some()));
+                if host_deadline_pending {
+                    object.insert(
+                        "status".into(),
+                        serde_json::to_value(old_unit.status).map_err(|error| error.to_string())?,
+                    );
+                }
+                if let Some(evidence) = old_unit.review_evidence.as_ref() {
+                    object.insert(
+                        "review_evidence".into(),
+                        serde_json::to_value(evidence).map_err(|error| error.to_string())?,
+                    );
+                }
+                if let Some(launch) = old_unit.review_launch.as_ref() {
+                    object.insert(
+                        "review_launch".into(),
+                        serde_json::to_value(launch).map_err(|error| error.to_string())?,
+                    );
+                }
+                if let Some(review_state) = old_unit.review_state.as_ref() {
+                    object.insert(
+                        "review_state".into(),
+                        serde_json::to_value(review_state).map_err(|error| error.to_string())?,
+                    );
+                }
+                if let Some(review_state) = withdrawals.get(&old_unit.id) {
+                    object.insert(
+                        "review_state".into(),
+                        serde_json::to_value(review_state).map_err(|error| error.to_string())?,
+                    );
+                    object.insert(
+                        "status".into(),
+                        serde_json::to_value(codex_history::task_context::UnitStatus::Cancelled)
+                            .map_err(|error| error.to_string())?,
+                    );
+                    object.insert(
+                        "review_decision_reason".into(),
+                        serde_json::to_value(Some(
+                            "Explicitly cancelled by the host-authorized completion Update.",
+                        ))
+                        .map_err(|error| error.to_string())?,
+                    );
+                }
+            }
+        }
+        let mut invalidated_conditions = std::collections::HashSet::new();
+        if let Some(previous) = previous_contract.as_ref() {
+            for condition in previous.conditions.iter().filter(|condition| {
+                condition.status == codex_history::task_context::AcceptanceStatus::Satisfied
+            }) {
+                for evidence in &condition.evidence {
+                    if !self
+                        .completion_evidence_matches_current_artifact(evidence)
+                        .await
+                    {
+                        invalidated_conditions.insert(condition.id.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        let latest = self
+            .latest_rencrow_task_state()
+            .await
+            .map_err(|error| error.to_string())?;
+        if latest
+            .as_ref()
+            .is_some_and(|state| state.boundary.root_task_id != root_task_id)
+        {
+            return Err("completion root does not match the latest accepted task state".into());
+        }
+        let completed = latest
+            .as_ref()
+            .map(|state| state.completed.clone())
+            .unwrap_or_default();
+        let accepted_history = latest
+            .as_ref()
+            .map(|state| state.accepted_history.clone())
+            .unwrap_or_default();
+        canonicalize_completion_state_evidence(
+            &mut completion_state,
+            &completed,
+            &accepted_history,
+        )?;
+        if !invalidated_conditions.is_empty()
+            && let Some(conditions) = completion_state
+                .get_mut("conditions")
+                .and_then(serde_json::Value::as_array_mut)
+        {
+            for condition in conditions {
+                let Some(id) = condition
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let has_new_host_evidence = previous_contract
+                    .as_ref()
+                    .and_then(|previous| previous.conditions.iter().find(|old| old.id == id))
+                    .is_some_and(|old| {
+                        let prior = old
+                            .evidence
+                            .iter()
+                            .map(|evidence| {
+                                (
+                                    evidence.task_id.as_str(),
+                                    evidence.task_revision,
+                                    evidence.artifact_ref.as_str(),
+                                    evidence.verification_ref.as_str(),
+                                )
+                            })
+                            .collect::<std::collections::HashSet<_>>();
+                        condition
+                            .get("evidence")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|evidence| {
+                                evidence.iter().any(|item| {
+                                    let identity = (
+                                        item.get("task_id")
+                                            .and_then(serde_json::Value::as_str),
+                                        item.get("task_revision")
+                                            .and_then(serde_json::Value::as_u64),
+                                        item.get("artifact_ref")
+                                            .and_then(serde_json::Value::as_str),
+                                        item.get("verification_ref")
+                                            .and_then(serde_json::Value::as_str),
+                                    );
+                                    matches!(identity, (Some(task_id), Some(revision), Some(artifact_ref), Some(verification_ref))
+                                        if !prior.contains(&(task_id, revision, artifact_ref, verification_ref)))
+                                })
+                            })
+                    });
+                if invalidated_conditions.contains(&id)
+                    && !has_new_host_evidence
+                    && let Some(condition) = condition.as_object_mut()
+                {
+                    condition.insert("status".into(), serde_json::Value::String("open".into()));
+                    if let Some(previous_evidence) = previous_contract
+                        .as_ref()
+                        .and_then(|previous| previous.conditions.iter().find(|old| old.id == id))
+                        .map(|previous| serde_json::to_value(&previous.evidence))
+                        .transpose()
+                        .map_err(|error| error.to_string())?
+                    {
+                        condition.insert("evidence".into(), previous_evidence);
+                    }
+                    condition.insert("unmet_reason".into(), serde_json::Value::String(
+                        "Previously accepted evidence no longer matches the current artifact revision.".into(),
+                    ));
+                }
+            }
+        }
+        // The stale-proof fallback above may restore the prior evidence after the incoming
+        // proposal was canonicalized. Keep that fallback aligned with the same accepted host
+        // receipts before the existing exact task-check and physical-artifact validation.
+        canonicalize_completion_state_evidence(
+            &mut completion_state,
+            &completed,
+            &accepted_history,
+        )?;
+        let mut evidence_refs = Vec::new();
+        collect_fresh_completion_evidence(
+            &completion_state,
+            previous_contract.as_ref(),
+            &mut evidence_refs,
+        );
+        #[cfg(test)]
+        trace_native_patch_wait("install:after-evidence-collection");
+        for (task_id, task_revision, artifact_ref, verification_ref) in evidence_refs {
+            #[cfg(test)]
+            trace_native_patch_wait("install:task-check-lookup-begin");
+            let attempt = self.latest_task_check_for_scope(&task_id, task_revision).await
+                .ok_or_else(|| format!("no current host verification exists for completion evidence {task_id}@{task_revision}"))?;
+            #[cfg(test)]
+            trace_native_patch_wait("install:task-check-lookup-end");
+            let receipt = match attempt.status {
+                crate::task_check::TaskCheckAttemptStatus::Finished(receipt) => receipt,
+                crate::task_check::TaskCheckAttemptStatus::Pending => {
+                    return Err("completion evidence verification is still running".into());
+                }
+                crate::task_check::TaskCheckAttemptStatus::ChangedArtifacts => {
+                    return Err("completion evidence verification is stale".into());
+                }
+            };
+            if !receipt.succeeded
+                || receipt.exit_code != 0
+                || receipt.artifact_before != receipt.artifact_after
+            {
+                return Err(
+                    "completion evidence does not have a successful stable verification receipt"
+                        .into(),
+                );
+            }
+            let paths = receipt
+                .artifact_after
+                .iter()
+                .map(|stamp| stamp.path.clone())
+                .collect::<Vec<_>>();
+            let current =
+                crate::task_check::hash_workspace_artifacts(&receipt.workspace_root, &paths)
+                    .ok_or_else(|| {
+                        "completion evidence artifacts are no longer available".to_string()
+                    })?;
+            if current != receipt.artifact_after {
+                return Err("completion evidence artifacts changed after verification".into());
+            }
+            let artifact_stamp_set = receipt
+                .artifact_after
+                .iter()
+                .map(|stamp| {
+                    serde_json::json!({
+                        "path": stamp.path.to_string_lossy(), "sha256": stamp.sha256,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let fingerprint = codex_history::compaction_candidate::digest(&serde_json::json!({
+                "task_id": receipt.task_id,
+                "task_revision": receipt.task_revision,
+                "workspace_root": receipt.workspace_root.to_string_lossy(),
+                "artifacts": artifact_stamp_set,
+            }))?;
+            let host_ref = format!("task-check:{}:{fingerprint}", receipt.call_id);
+            if artifact_ref != host_ref || verification_ref != host_ref {
+                return Err("completion evidence does not match its current host receipt".into());
+            }
+        }
+        let mut completion_state: codex_history::task_context::CompletionState =
+            serde_json::from_value(completion_state).map_err(|error| error.to_string())?;
+        let has_new_revalidation = completion_state.units.iter().any(|unit| {
+            unit.review_revalidation_of.is_some()
+                && previous_contract.as_ref().is_none_or(|previous| {
+                    !previous.units.iter().any(|old_unit| old_unit.id == unit.id)
+                })
+        });
+        if let Some(previous) = previous_contract.as_ref() {
+            for old_unit in previous.units.iter().filter(|unit| {
+                unit.kind == codex_history::task_context::CompletionUnitKind::Review
+                    && unit.status == codex_history::task_context::UnitStatus::Done
+                    && unit.review_state.is_none()
+            }) {
+                let previous_definition_digest =
+                    codex_history::task_context::completion_condition_definitions_sha256(
+                        previous,
+                        &old_unit.condition_refs,
+                    )?;
+                let current_definition_digest =
+                    codex_history::task_context::completion_condition_definitions_sha256(
+                        &completion_state,
+                        &old_unit.condition_refs,
+                    )?;
+                let explicitly_revalidated = completion_state.units.iter().any(|unit| {
+                    unit.review_revalidation_of.as_deref() == Some(old_unit.id.as_str())
+                });
+                if previous_definition_digest != current_definition_digest
+                    && !explicitly_revalidated
+                {
+                    return Err(format!(
+                        "condition definitions for adopted legacy review {} changed without an explicit revalidation review",
+                        old_unit.id
+                    ));
+                }
+            }
+        }
+        let new_revalidation_condition_digests = completion_state
+            .units
+            .iter()
+            .filter(|unit| {
+                unit.review_revalidation_of.is_some()
+                    && previous_contract.as_ref().is_none_or(|previous| {
+                        !previous.units.iter().any(|old_unit| old_unit.id == unit.id)
+                    })
+            })
+            .map(|unit| {
+                codex_history::task_context::completion_condition_definitions_sha256(
+                    &completion_state,
+                    &unit.condition_refs,
+                )
+                .map(|digest| (unit.id.clone(), digest))
+            })
+            .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+        let revalidation_dependencies = completion_state
+            .units
+            .iter()
+            .filter_map(|unit| {
+                if unit.review_revalidation_of.is_none()
+                    || previous_contract.as_ref().is_some_and(|previous| {
+                        previous.units.iter().any(|old_unit| old_unit.id == unit.id)
+                    })
+                {
+                    return None;
+                }
+                let source_id = unit.review_revalidation_of.as_deref()?;
+                let source_contract = previous_contract.as_ref()?;
+                let source = source_contract
+                    .units
+                    .iter()
+                    .find(|source| source.id == source_id)?;
+                let target = unit.review_target.as_ref()?;
+                let accepted_artifact_ref = completed.get(&target.task_id)?.artifact_ref.as_str();
+                let accepted_fingerprint =
+                    codex_history::task_context::task_check_artifact_fingerprint(
+                        accepted_artifact_ref,
+                    )?;
+                (codex_history::task_context::completion_review_target_has_exact_execution_dependency(
+                    source_contract,
+                    unit,
+                    accepted_fingerprint,
+                ) && codex_history::task_context::completion_review_revalidation_dependencies_match(
+                    source_contract,
+                    &completion_state,
+                    source,
+                    unit,
+                    accepted_fingerprint,
+                ))
+                .then(|| unit.id.clone())
+            })
+            .collect::<std::collections::HashSet<_>>();
+        if has_new_revalidation
+            && completion_state.units.iter().any(|unit| {
+                unit.review_revalidation_of.is_some()
+                    && previous_contract.as_ref().is_none_or(|previous| {
+                        !previous.units.iter().any(|old_unit| old_unit.id == unit.id)
+                    })
+                    && !revalidation_dependencies.contains(&unit.id)
+            })
+        {
+            return Err(
+                "review revalidation requires its accepted target and execution dependency in the persisted current plan".into(),
+            );
+        }
+        if has_new_revalidation {
+            // Anchor the old adoption together with the latest accepted execution dependency
+            // before the revalidation edge is added to the contract.
+            self.persist_autonomous_completion_snapshot().await?;
+            previous_snapshot_receipt = self
+                .state
+                .lock()
+                .await
+                .rencrow_completion_last_persisted_snapshot
+                .clone();
+        }
+        let mut revalidated_sources = std::collections::HashSet::new();
+        for unit in completion_state.units.iter_mut().filter(|unit| {
+            unit.review_revalidation_of.is_some()
+                && previous_contract.as_ref().is_none_or(|previous| {
+                    !previous.units.iter().any(|old_unit| old_unit.id == unit.id)
+                })
+        }) {
+            let source_id = unit.review_revalidation_of.as_deref().ok_or_else(|| {
+                "review revalidation is missing its source obligation id".to_string()
+            })?;
+            if unit.kind != codex_history::task_context::CompletionUnitKind::Review
+                || unit.status != codex_history::task_context::UnitStatus::Planned
+                || unit.review_state.is_some()
+                || !revalidated_sources.insert(source_id.to_string())
+            {
+                return Err(
+                    "review revalidation must name one new planned review per adopted obligation"
+                        .into(),
+                );
+            }
+            let source = previous_contract
+                .as_ref()
+                .and_then(|previous| {
+                    previous
+                        .units
+                        .iter()
+                        .find(|candidate| candidate.id == source_id)
+                })
+                .ok_or_else(|| {
+                    "review revalidation source is not an existing obligation".to_string()
+                })?;
+            let source_adoption_sha256 =
+                codex_history::task_context::completion_review_adoption_sha256(source)?;
+            let condition_definitions_sha256 = new_revalidation_condition_digests
+                .get(&unit.id)
+                .cloned()
+                .ok_or_else(|| "new review revalidation has no condition digest".to_string())?;
+            let source_evidence = source
+                .review_evidence
+                .as_ref()
+                .ok_or_else(|| "review revalidation source has no adopted evidence".to_string())?;
+            let target = unit
+                .review_target
+                .as_ref()
+                .ok_or_else(|| "new review revalidation has no target".to_string())?;
+            let accepted = completed.get(&target.task_id).ok_or_else(|| {
+                "review revalidation target has no current accepted receipt".to_string()
+            })?;
+            let accepted_artifact_fingerprint =
+                codex_history::task_context::task_check_artifact_fingerprint(
+                    &accepted.artifact_ref,
+                )
+                .ok_or_else(|| {
+                    "accepted artifact receipt has an invalid fingerprint".to_string()
+                })?;
+            let source_artifact_fingerprint =
+                codex_history::task_context::task_check_artifact_fingerprint(
+                    &source_evidence.target_artifact_ref,
+                )
+                .ok_or_else(|| {
+                    "adopted review source has an invalid artifact fingerprint".to_string()
+                })?;
+            let persisted_snapshot = previous_snapshot_receipt
+                .as_ref()
+                .filter(|receipt| receipt.root_task_id == root_task_id)
+                .ok_or_else(|| {
+                    "review revalidation source has no persisted snapshot receipt".to_string()
+                })?;
+            let persisted_source_matches = match persisted_snapshot.version {
+                1 => persisted_snapshot
+                    .legacy_review_bindings
+                    .get(source_id)
+                    .is_some_and(|binding| {
+                        binding.contract_revision <= previous_contract
+                            .as_ref()
+                            .map_or(0, |contract| contract.contract_revision)
+                            && binding.status
+                                == codex_history::task_context::UnitStatus::Done
+                            && binding.review_target == source.review_target
+                            && binding.condition_refs == source.condition_refs
+                            && binding.depends_on == source.depends_on
+                            && binding.evidence.as_ref() == Some(source_evidence)
+                    }),
+                2 => persisted_snapshot
+                    .legacy_review_bindings
+                    .get(source_id)
+                    .is_some_and(|binding| {
+                        binding.status == codex_history::task_context::UnitStatus::Done
+                            && binding.review_target == source.review_target
+                            && binding.condition_refs == source.condition_refs
+                            && binding.depends_on == source.depends_on
+                            && binding.evidence.as_ref() == Some(source_evidence)
+                    })
+                    || source
+                        .review_state
+                        .as_ref()
+                        .and_then(|review| review.active_attempt.as_ref())
+                        .zip(persisted_snapshot.review_attempts.get(source_id))
+                        .is_some_and(|(attempt, persisted)| {
+                        let terminal_source_sha256 = attempt
+                            .terminal_source
+                            .as_ref()
+                            .and_then(|source| {
+                                serde_json::to_value(source)
+                                    .ok()
+                                    .and_then(|value| {
+                                        codex_history::compaction_candidate::digest(&value).ok()
+                                    })
+                            });
+                        attempt.attempt_id == persisted.attempt_id
+                            && attempt.status
+                                == codex_history::task_context::CompletionReviewAttemptStatus::Completed
+                            && persisted.status
+                                == codex_history::task_context::CompletionReviewAttemptStatus::Completed
+                            && attempt.reviewer_thread_id == persisted.reviewer_thread_id
+                            && attempt.reviewer_turn_id == persisted.reviewer_turn_id
+                            && attempt.target_task_id == persisted.target_task_id
+                            && attempt.target_task_revision == persisted.target_task_revision
+                            && attempt.target_artifact_ref == persisted.target_artifact_ref
+                            && terminal_source_sha256 == persisted.terminal_source_sha256
+                    }),
+                _ => false,
+            };
+            let existing_active_successor = previous_contract.as_ref().is_some_and(|previous| {
+                previous.units.iter().any(|candidate| {
+                    candidate.review_revalidation_of.as_deref() == Some(source_id)
+                        && candidate.status != codex_history::task_context::UnitStatus::Cancelled
+                })
+            });
+            if unit.condition_refs != source.condition_refs {
+                return Err(
+                    "review revalidation must preserve condition_refs exactly from the adopted source unit named by review_revalidation_of; copy that unit's array from status without adding or removing conditions".into(),
+                );
+            }
+            if source.status != codex_history::task_context::UnitStatus::Done
+                || source.kind != codex_history::task_context::CompletionUnitKind::Review
+                || target.task_revision != accepted.revision
+                || !revalidation_dependencies.contains(&unit.id)
+                || (accepted_artifact_fingerprint == source_artifact_fingerprint
+                    && condition_definitions_sha256
+                        == codex_history::task_context::completion_condition_definitions_sha256(
+                            previous_contract.as_ref().ok_or_else(|| {
+                                "review revalidation requires an existing completion contract"
+                                    .to_string()
+                            })?,
+                            &source.condition_refs,
+                        )?)
+                || accepted.revision == 0
+                || source_id == unit.id.as_str()
+                || previous_contract.as_ref().is_some_and(|previous| {
+                    previous
+                        .units
+                        .iter()
+                        .any(|candidate| candidate.id == unit.id)
+                })
+                || source
+                    .review_revalidation_of
+                    .as_ref()
+                    .is_some_and(|ancestor| ancestor == &unit.id)
+                || existing_active_successor
+                || !persisted_source_matches
+            {
+                return Err(
+                    "review revalidation must bind the exact adopted obligation to a current accepted target without replacing an active successor".into(),
+                );
+            }
+            let current_target_ref = self
+                .current_completion_review_target_ref(&target.task_id, target.task_revision)
+                .await?;
+            if codex_history::task_context::task_check_artifact_fingerprint(&current_target_ref)
+                != Some(accepted_artifact_fingerprint)
+            {
+                return Err("current verified target differs from its accepted receipt".into());
+            }
+            let source_snapshot = codex_history::task_context::CompletionReviewSnapshotRef {
+                version: persisted_snapshot.version,
+                sha256: persisted_snapshot.sha256.clone(),
+            };
+            unit.review_state = Some(codex_history::task_context::CompletionReviewState {
+                version: 1,
+                obligation_unit_id: unit.id.clone(),
+                active_attempt: None,
+                historical_failure: None,
+                retry_reservation_prior_historical_failure: None,
+                previous_attempt_ref: None,
+                retry_authorization: None,
+                withdrawal: None,
+                revalidation: Some(
+                    codex_history::task_context::CompletionReviewRevalidationSource {
+                        source_unit_id: source_id.to_string(),
+                        source_adoption_sha256,
+                        source_snapshot,
+                        required_artifact_fingerprint: accepted_artifact_fingerprint.to_string(),
+                        source_condition_definitions_sha256: codex_history::task_context::completion_condition_definitions_sha256(
+                            previous_contract.as_ref().ok_or_else(|| "review revalidation requires an existing completion contract".to_string())?,
+                            &source.condition_refs,
+                        )?,
+                        required_condition_definitions_sha256: condition_definitions_sha256,
+                        update_call_id: update_call_id
+                            .as_deref()
+                            .filter(|call_id| !call_id.trim().is_empty())
+                            .ok_or_else(|| {
+                                "review revalidation requires an explicit host Update call".to_string()
+                            })?
+                            .to_string(),
+                    },
+                ),
+            });
+        }
+        if let Some(previous) = previous_contract.as_ref() {
+            if previous.blocker.is_some() {
+                completion_state.blocker = previous.blocker.clone();
+            } else if completion_state
+                .blocker
+                .as_ref()
+                .is_some_and(|blocker| blocker.review_owner.is_some())
+            {
+                return Err(
+                    "model update cannot create a host-owned reviewer blocker source".into(),
+                );
+            }
+        }
+        if completion_state.contract_revision == 0 {
+            return Err("completion state requires a positive contract revision".into());
+        }
+        // Retry bindings are host-owned, so validate them against the same host plan history.
+        completion_state.plan_reviews = previous_contract
+            .as_ref()
+            .map(|previous| previous.plan_reviews.clone())
+            .unwrap_or_default();
+        codex_history::task_context::validate_completion_state_with_history(
+            Some(&completion_state),
+            &completed,
+            &accepted_history,
+        )?;
+        if completion_state.conditions.iter().any(|condition| {
+            condition.status == codex_history::task_context::AcceptanceStatus::Waived
+        }) {
+            return Err(
+                "waiving an acceptance condition is not authorized by this host action".into(),
+            );
+        }
+        let mut product_progress_conditions = std::collections::HashSet::new();
+        if let Some(previous) = previous_contract.as_ref() {
+            for condition in completion_state.conditions.iter().filter(|condition| {
+                condition.status == codex_history::task_context::AcceptanceStatus::Satisfied
+            }) {
+                let Some(old) = previous
+                    .conditions
+                    .iter()
+                    .find(|old| old.id == condition.id)
+                else {
+                    product_progress_conditions.insert(condition.id.clone());
+                    continue;
+                };
+                let prior_proof_invalidated = invalidated_conditions.contains(&condition.id);
+                let mut old_bytes = std::collections::HashSet::new();
+                let mut new_bytes = std::collections::HashSet::new();
+                let mut comparable = true;
+                for evidence in &old.evidence {
+                    if let Some(bytes) = self.task_evidence_artifact_bytes(evidence).await {
+                        old_bytes.extend(bytes);
+                    } else {
+                        comparable = false;
+                    }
+                }
+                for evidence in &condition.evidence {
+                    if let Some(bytes) = self.task_evidence_artifact_bytes(evidence).await {
+                        new_bytes.extend(bytes);
+                    } else {
+                        comparable = false;
+                    }
+                }
+                let old_bytes = (comparable && !old.evidence.is_empty()).then_some(old_bytes);
+                let new_bytes = comparable.then_some(new_bytes);
+                if condition_progress_is_product_progress(
+                    !old.evidence.is_empty(),
+                    old.status == codex_history::task_context::AcceptanceStatus::Satisfied,
+                    prior_proof_invalidated,
+                    old_bytes.as_ref(),
+                    new_bytes.as_ref(),
+                ) {
+                    product_progress_conditions.insert(condition.id.clone());
+                }
+            }
+        } else {
+            product_progress_conditions.extend(
+                completion_state
+                    .conditions
+                    .iter()
+                    .filter(|condition| {
+                        condition.status == codex_history::task_context::AcceptanceStatus::Satisfied
+                    })
+                    .map(|condition| condition.id.clone()),
+            );
+        }
+        {
+            let mut state = self.state.lock().await;
+            if let Some((active_root, previous)) = &state.rencrow_completion_state {
+                if active_root != &root_task_id {
+                    return Err("completion state root does not match the active contract".into());
+                }
+                if completion_state.contract_revision < previous.contract_revision {
+                    return Err("completion contract revision cannot move backwards".into());
+                }
+                completion_state.paused = previous.paused;
+                completion_state.consumed_host_events = previous.consumed_host_events.clone();
+                let prior = previous
+                    .conditions
+                    .iter()
+                    .map(|item| (item.id.as_str(), item))
+                    .collect::<std::collections::HashMap<_, _>>();
+                if completion_state.conditions.iter().any(|item| {
+                    prior.get(item.id.as_str()).is_some_and(|old| {
+                        item.revision < old.revision
+                            || (item.result != old.result
+                                || item.scope != old.scope
+                                || item.verification != old.verification
+                                || item.acceptance_criteria != old.acceptance_criteria)
+                            || (old.status
+                                == codex_history::task_context::AcceptanceStatus::Satisfied
+                                && item.status
+                                    != codex_history::task_context::AcceptanceStatus::Satisfied
+                                && (!invalidated_conditions.contains(&item.id)
+                                    || item
+                                        .unmet_reason
+                                        .as_ref()
+                                        .is_none_or(|reason| reason.trim().is_empty())))
+                            || (item.status
+                                == codex_history::task_context::AcceptanceStatus::Satisfied
+                                && old.status
+                                    != codex_history::task_context::AcceptanceStatus::Satisfied
+                                && item.evidence == old.evidence)
+                    })
+                }) || previous.conditions.iter().any(|old| {
+                    !completion_state
+                        .conditions
+                        .iter()
+                        .any(|item| item.id == old.id)
+                }) {
+                    return Err(
+                    "acceptance conditions cannot be removed, weakened, or redefined by a model update; a revision increment is not owner authorization".into(),
+                );
+                }
+            }
+            if let Some((_, previous)) = &state.rencrow_completion_state {
+                completion_state.paused = previous.paused;
+                completion_state.consumed_host_events = previous.consumed_host_events.clone();
+            } else {
+                completion_state.paused = state.rencrow_completion_paused;
+                completion_state.consumed_host_events.clear();
+            }
+            let now = chrono::Utc::now().timestamp();
+            if let Some((_, previous)) = &state.rencrow_completion_state {
+                for approach in &mut completion_state.failed_approaches {
+                    if !previous.failed_approaches.iter().any(|old| old == approach) {
+                        approach.recorded_at = now;
+                    }
+                }
+            } else {
+                for approach in &mut completion_state.failed_approaches {
+                    approach.recorded_at = now;
+                }
+            }
+            let prior_progress = state
+                .rencrow_completion_state
+                .as_ref()
+                .and_then(|(_, old)| old.product_progress_at);
+            completion_state.units_completed_since_review = state
+                .rencrow_completion_state
+                .as_ref()
+                .map(|(_, old)| old.units_completed_since_review)
+                .unwrap_or(0);
+            completion_state.plan_review_at = state
+                .rencrow_completion_state
+                .as_ref()
+                .and_then(|(_, old)| old.plan_review_at)
+                .or(Some(now));
+            completion_state.plan_reviews = state
+                .rencrow_completion_state
+                .as_ref()
+                .map(|(_, old)| old.plan_reviews.clone())
+                .unwrap_or_default();
+            completion_state.product_progress_at = prior_progress;
+            completion_state.runtime_recovery_at = state
+                .rencrow_completion_state
+                .as_ref()
+                .and_then(|(_, old)| old.runtime_recovery_at);
+            completion_state.activity_at = state
+                .rencrow_completion_state
+                .as_ref()
+                .and_then(|(_, old)| old.activity_at);
+            if !product_progress_conditions.is_empty() {
+                completion_state.product_progress_at = Some(now);
+                completion_state.activity_at = Some(now);
+                completion_state.units_completed_since_review = 0;
+                completion_state.plan_review_at = Some(now);
+            }
+            state.rencrow_completion_state = Some((root_task_id, completion_state));
+        }
+        #[cfg(test)]
+        trace_native_patch_wait("install:snapshot-persist-begin");
+        if let Err(error) = self.persist_autonomous_completion_snapshot().await {
+            if !withdrawals.is_empty()
+                && let Some((root, mut previous)) = previous_canonical
+            {
+                previous.paused = true;
+                let mut state = self.state.lock().await;
+                state.rencrow_completion_state = Some((root, previous));
+                state.rencrow_completion_paused = true;
+            }
+            return Err(error);
+        }
+        #[cfg(test)]
+        trace_native_patch_wait("install:snapshot-persist-end");
+        Ok(())
+    }
+
+    /// Reopen an accepted task and reserve its next real execution boundary in one install.
+    pub(crate) async fn reserve_common_harness_iteration_after_target_change(
+        &self,
+        root: &str,
+        expected: &codex_history::task_context::CommonHarnessStateV1,
+        target: crate::common_harness_io::ArtifactSetV1,
+    ) -> Result<(), String> {
+        use codex_history::task_context::AcceptanceStatus;
+        use codex_history::task_context::CompletionUnit;
+        use codex_history::task_context::CompletionUnitKind;
+        use codex_history::task_context::EvidenceLifecycleV1;
+        use codex_history::task_context::HostEventV1;
+        use codex_history::task_context::TaskRunStatusV1;
+        use codex_history::task_context::UnitStatus;
+
+        let owner_guard = self.completion_owner_guard().await;
+        let mut completion = {
+            let state = self.state.lock().await;
+            if state.active_task_scope.is_some() || state.pending_task_boundary.is_some() {
+                return Err(
+                    "cannot reserve another execution while a scope or boundary is active".into(),
+                );
+            }
+            let (active_root, completion) = state
+                .rencrow_completion_state
+                .as_ref()
+                .ok_or_else(|| "common-harness reservation has no canonical state".to_string())?;
+            if active_root != root || completion.common_harness.as_ref() != Some(expected) {
+                return Err("common-harness state changed before execution reservation".into());
+            }
+            completion.clone()
+        };
+        if expected.request.execution_owner
+            != codex_history::task_context::ExecutionOwnerV1::StandaloneSwitch
+            || expected.run_state.owner_id
+                != super::common_harness::common_harness_runtime_owner_id(
+                    &self.thread_id.to_string(),
+                )
+            || expected.run_state.status != TaskRunStatusV1::Completed
+            || !expected.run_state.unsettled_operation_refs.is_empty()
+        {
+            return Err(
+                "common-harness reservation requires an accepted local task owned by this runtime"
+                    .into(),
+            );
+        }
+        if target.binding.workspace_binding_ref != expected.request.workspace_ref
+            || !target
+                .matches_workspace()
+                .map_err(|error| format!("recheck iteration target: {error}"))?
+        {
+            return Err("common-harness target changed before execution reservation".into());
+        }
+        if target.digest == expected.run_state.target_version {
+            return Ok(());
+        }
+        let accepted = self
+            .latest_rencrow_task_state()
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                "iteration reservation requires the prior accepted task boundary".to_string()
+            })?;
+        let predecessor = completion
+            .units
+            .iter()
+            .find(|unit| {
+                unit.kind == CompletionUnitKind::Execution
+                    && unit.status == UnitStatus::Done
+                    && unit.id == accepted.boundary.closed_task_id
+            })
+            .ok_or_else(|| {
+                "iteration reservation cannot identify its accepted predecessor".to_string()
+            })?;
+        if accepted.boundary.root_task_id != root
+            || accepted
+                .completed
+                .get(&predecessor.id)
+                .is_none_or(|receipt| receipt.revision != accepted.boundary.closed_task_revision)
+        {
+            return Err(
+                "iteration predecessor does not match the accepted root and revision".into(),
+            );
+        }
+        let predecessor_id = predecessor.id.clone();
+        let required_ids = expected
+            .request
+            .conditions
+            .iter()
+            .filter(|condition| condition.required)
+            .map(|condition| condition.condition_id.clone())
+            .collect::<Vec<_>>();
+        let updated = expected
+            .apply_host_event(
+                super::common_harness::common_harness_fence(expected),
+                HostEventV1::InvalidateEvidence {
+                    evidence_ids: expected
+                        .evidence_refs
+                        .iter()
+                        .filter(|evidence| evidence.lifecycle == EvidenceLifecycleV1::Current)
+                        .map(|evidence| evidence.evidence_id.clone())
+                        .collect(),
+                    new_target_version: target.digest,
+                },
+            )
+            .map_err(|error| format!("invalidate accepted common-harness target: {error:?}"))?;
+        for condition in &mut completion.conditions {
+            if required_ids.contains(&condition.id) {
+                condition.status = AcceptanceStatus::Open;
+                condition.evidence.clear();
+                condition.unmet_reason =
+                    Some("Accepted target changed; verify the current target.".into());
+            }
+        }
+        completion.current_unit = None;
+        if updated.run_state.status == TaskRunStatusV1::Queued {
+            let prefix = format!("{}-iteration-", updated.request.task_id);
+            let reserved_id = (2..=256)
+                .map(|suffix| format!("{prefix}{suffix}"))
+                .find(|id| completion.units.iter().all(|unit| unit.id != *id))
+                .ok_or_else(|| "common-harness execution reservation IDs exhausted".to_string())?;
+            completion.units.push(CompletionUnit {
+                id: reserved_id.clone(),
+                purpose: "Re-verify the changed accepted target".into(),
+                status: UnitStatus::Ready,
+                kind: CompletionUnitKind::Execution,
+                condition_refs: required_ids,
+                depends_on: vec![predecessor_id],
+                evidence: Vec::new(),
+                task_refs: Vec::new(),
+                review_target: None,
+                review_evidence: None,
+                review_launch: None,
+                review_decision_reason: None,
+                review_state: None,
+                review_revalidation_of: None,
+            });
+            completion.next_action = Some(format!(
+                "Call task_context_boundary with {}",
+                serde_json::json!({
+                    "action":"begin", "root_task_id":root, "task_id":reserved_id, "task_revision":1
+                })
+            ));
+            completion.current_unit = Some(reserved_id);
+        } else {
+            completion.next_action =
+                Some("Return the exhausted task and its unmet conditions.".into());
+        }
+        completion.contract_revision = completion
+            .contract_revision
+            .checked_add(1)
+            .ok_or_else(|| "completion contract revision exhausted".to_string())?;
+        completion.common_harness = Some(updated);
+        let value = serde_json::to_value(completion).map_err(|error| error.to_string())?;
+        let result = self
+            .install_rencrow_completion_state_guarded(root.to_owned(), value, None, &owner_guard)
+            .await;
+        if result.is_err() {
+            self.mark_completion_paused_in_memory().await;
+        }
+        result
+    }
+
+    pub(crate) async fn apply_common_harness_host_event(
+        &self,
+        root_task_id: &str,
+        fence: codex_history::task_context::StateFenceV1,
+        event: codex_history::task_context::HostEventV1,
+    ) -> Result<codex_history::task_context::CommonHarnessStateV1, String> {
+        let review_guard = self.completion_review_owner_guard().await;
+        self.apply_common_harness_host_event_guarded(root_task_id, fence, event, &review_guard)
+            .await
+    }
+
+    pub(crate) async fn completion_owner_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.completion_review_owner_guard().await
+    }
+
+    pub(crate) async fn apply_common_harness_host_event_guarded(
+        &self,
+        root_task_id: &str,
+        fence: codex_history::task_context::StateFenceV1,
+        event: codex_history::task_context::HostEventV1,
+        review_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<codex_history::task_context::CommonHarnessStateV1, String> {
+        self.apply_common_harness_host_event_guarded_inner(
+            root_task_id,
+            fence,
+            event,
+            CommonHarnessHostAuthority::CurrentRuntime,
+            review_guard,
+        )
+        .await
+    }
+
+    /// Only a freshly verified local writer can replace a restored runtime owner.
+    /// This authority applies to TakeOwnership alone; it cannot settle an old operation.
+    pub(super) async fn take_over_common_harness_local_writer(
+        &self,
+        root_task_id: &str,
+        turn: &TurnContext,
+        supplied_proof: super::common_harness_writer::VerifiedLocalWriterProof,
+    ) -> Result<codex_history::task_context::CommonHarnessStateV1, String> {
+        if !matches!(
+            &turn.session_source,
+            SessionSource::Cli | SessionSource::VSCode | SessionSource::Exec
+        ) {
+            return Err("common-harness writer takeover requires the root execution route".into());
+        }
+        let review_guard = self.completion_owner_guard().await;
+        let fresh_proof = super::common_harness_writer::verify_local_writer(self)
+            .await
+            .map_err(|error| format!("recheck common-harness local writer: {error}"))?;
+        let turn_home = turn
+            .config
+            .codex_home
+            .as_path()
+            .canonicalize()
+            .map_err(|error| format!("resolve takeover turn storage: {error}"))?;
+        if supplied_proof != fresh_proof
+            || fresh_proof.thread_id() != self.thread_id
+            || fresh_proof.codex_home() != turn_home
+        {
+            return Err("common-harness writer proof changed or belongs to another session".into());
+        }
+        let current = self.current_common_harness_state(root_task_id).await?;
+        let runtime_owner_id =
+            super::common_harness::common_harness_runtime_owner_id(&self.thread_id.to_string());
+        if current.run_state.owner_id == runtime_owner_id {
+            return Ok(current);
+        }
+        let new_owner_epoch = current
+            .run_state
+            .owner_epoch
+            .checked_add(1)
+            .ok_or_else(|| "common-harness owner epoch is exhausted".to_string())?;
+        let fence = super::common_harness::common_harness_fence(&current);
+        let proof_ref = crate::common_harness_artifacts::write_operation_artifact(
+            fresh_proof.codex_home(),
+            self.thread_id,
+            &serde_json::json!({
+                "format":"common-harness-local-writer-takeover/1",
+                "root_task_id":root_task_id,
+                "task_id":current.request.task_id,
+                "request_revision":fence.request_revision,
+                "expected_state_version":fence.expected_state_version,
+                "previous_owner_id":current.run_state.owner_id,
+                "previous_owner_epoch":fence.owner_epoch,
+                "new_owner_id":runtime_owner_id,
+                "new_owner_epoch":new_owner_epoch,
+                "attempt_no":current.run_state.attempt_no,
+                "workspace_ref":current.request.workspace_ref,
+                "permission_snapshot_ref":current.request.permission_snapshot_ref,
+                "observed_permission_snapshot_ref":super::common_harness::permission_snapshot_ref(&turn.config)?,
+                "writer":{
+                    "thread_id":fresh_proof.thread_id(),
+                    "rollout_path":fresh_proof.rollout_path(),
+                    "codex_home":fresh_proof.codex_home(),
+                },
+            }),
+        )?;
+        let authority = CommonHarnessTakeoverAuthority {
+            previous_owner_id: current.run_state.owner_id,
+            previous_owner_epoch: current.run_state.owner_epoch,
+            fence: fence.clone(),
+            new_owner_id: runtime_owner_id.clone(),
+            new_owner_epoch,
+            proof_ref: proof_ref.clone(),
+        };
+        self.apply_common_harness_host_event_guarded_inner(
+            root_task_id,
+            fence,
+            codex_history::task_context::HostEventV1::TakeOwnership {
+                new_owner_id: runtime_owner_id,
+                new_owner_epoch,
+                takeover_proof_ref: proof_ref,
+            },
+            CommonHarnessHostAuthority::VerifiedTakeover(&authority),
+            &review_guard,
+        )
+        .await
+    }
+
+    async fn apply_common_harness_host_event_guarded_inner(
+        &self,
+        root_task_id: &str,
+        fence: codex_history::task_context::StateFenceV1,
+        event: codex_history::task_context::HostEventV1,
+        authority: CommonHarnessHostAuthority<'_>,
+        review_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<codex_history::task_context::CommonHarnessStateV1, String> {
+        #[cfg(test)]
+        let is_invalidate_event = matches!(
+            &event,
+            codex_history::task_context::HostEventV1::InvalidateEvidence { .. }
+        );
+        #[cfg(test)]
+        if is_invalidate_event {
+            trace_native_patch_wait("invalidate:guarded-inner-begin");
+        }
+        let canonical = self
+            .state
+            .lock()
+            .await
+            .rencrow_completion_state
+            .clone()
+            .filter(|(root, _)| root == root_task_id)
+            .map(|(_, state)| state)
+            .ok_or_else(|| "common-harness completion state is unavailable".to_string())?;
+        let mut completion = super::completion_review::project_completion_state(&canonical)
+            .map_err(|error| format!("project common-harness completion state: {error}"))?;
+        let current = completion
+            .common_harness
+            .as_ref()
+            .ok_or_else(|| "active completion state is not common-harness v1".to_string())?;
+        let runtime_owner_id =
+            super::common_harness::common_harness_runtime_owner_id(&self.thread_id.to_string());
+        let authorized_owner = match authority {
+            CommonHarnessHostAuthority::CurrentRuntime => {
+                current.run_state.owner_id == runtime_owner_id
+            }
+            CommonHarnessHostAuthority::VerifiedTakeover(binding) => {
+                current.run_state.owner_id == binding.previous_owner_id
+                    && current.run_state.owner_epoch == binding.previous_owner_epoch
+                    && fence == binding.fence
+                    && binding.new_owner_id == runtime_owner_id
+                    && matches!(&event,
+                        codex_history::task_context::HostEventV1::TakeOwnership {
+                            new_owner_id, new_owner_epoch, takeover_proof_ref,
+                        } if new_owner_id == &binding.new_owner_id
+                            && new_owner_epoch == &binding.new_owner_epoch
+                            && takeover_proof_ref == &binding.proof_ref)
+            }
+        };
+        if !authorized_owner {
+            return Err(
+                "common-harness host event rejected because this thread does not own the current writer epoch".into(),
+            );
+        }
+        let proposed = current
+            .apply_host_event(fence, event)
+            .map_err(|error| format!("common-harness state transition rejected: {error:?}"))?;
+        #[cfg(test)]
+        if is_invalidate_event {
+            trace_native_patch_wait("invalidate:reducer-complete");
+        }
+        completion.common_harness = Some(proposed.clone());
+        let encoded = serde_json::to_vec(&completion).map_err(|error| error.to_string())?;
+        if encoded.len() > codex_history::task_context::MAX_COMPLETION_CHECKPOINT_BYTES {
+            return Err("host common-harness state exceeds checkpoint size limit".into());
+        }
+        let value = serde_json::to_value(completion).map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        if is_invalidate_event {
+            trace_native_patch_wait("invalidate:install-call");
+        }
+        self.install_rencrow_completion_state_guarded(
+            root_task_id.to_string(),
+            value,
+            None,
+            review_guard,
+        )
+        .await?;
+        #[cfg(test)]
+        if is_invalidate_event {
+            trace_native_patch_wait("invalidate:install-return");
+        }
+        Ok(proposed)
+    }
+
+    pub(crate) async fn rencrow_completion_state(
+        &self,
+        root_task_id: &str,
+    ) -> Option<codex_history::task_context::CompletionState> {
+        let contract = self
+            .state
+            .lock()
+            .await
+            .rencrow_completion_state
+            .as_ref()
+            .filter(|(root, _)| root == root_task_id)
+            .map(|(_, completion_state)| completion_state.clone())?;
+        super::completion_review::project_completion_state(&contract).ok()
+    }
+
+    async fn current_completion_review_artifact_fingerprints(
+        &self,
+        contract: &codex_history::task_context::CompletionState,
+        accepted_tasks: &std::collections::BTreeMap<
+            String,
+            codex_history::task_context::AcceptedTaskReceipt,
+        >,
+    ) -> std::collections::HashMap<String, String> {
+        let task_ids = contract
+            .units
+            .iter()
+            .filter(|unit| unit.kind == codex_history::task_context::CompletionUnitKind::Review)
+            .filter_map(|unit| {
+                unit.review_target
+                    .as_ref()
+                    .map(|target| target.task_id.clone())
+            })
+            .collect::<std::collections::HashSet<_>>();
+        let mut fingerprints = std::collections::HashMap::new();
+        for task_id in task_ids {
+            let Some(accepted) = accepted_tasks.get(&task_id) else {
+                continue;
+            };
+            let Ok(artifact_ref) = self
+                .current_completion_review_target_ref(&task_id, accepted.revision)
+                .await
+            else {
+                continue;
+            };
+            if let Some(fingerprint) =
+                codex_history::task_context::task_check_artifact_fingerprint(&artifact_ref)
+            {
+                fingerprints.insert(task_id, fingerprint.to_string());
+            }
+        }
+        fingerprints
+    }
+
+    async fn completion_observation_is_current(
+        &self,
+        expected_root_task_id: &str,
+        expected_contract: &codex_history::task_context::CompletionState,
+        expected_snapshot_receipt: Option<&crate::state::CompletionSnapshotReceipt>,
+        expected_paused: bool,
+        expected_uncollected_children: &std::collections::HashSet<String>,
+        expected_task_state: Option<&codex_history::task_context::StoredTaskState>,
+    ) -> bool {
+        let current_task_state = self.latest_rencrow_task_state().await.ok().flatten();
+        if current_task_state.as_ref() != expected_task_state {
+            return false;
+        }
+        let state = self.state.lock().await;
+        state.rencrow_completion_paused == expected_paused
+            && state.rencrow_completion_uncollected_children == *expected_uncollected_children
+            && state.rencrow_completion_last_persisted_snapshot.as_ref()
+                == expected_snapshot_receipt
+            && state
+                .rencrow_completion_state
+                .as_ref()
+                .is_some_and(|(root, contract)| {
+                    root == expected_root_task_id && contract == expected_contract
+                })
+    }
+
+    pub(crate) async fn autonomous_completion_current_review_scope_reason(&self) -> Option<String> {
+        let latest_task_state = self.latest_rencrow_task_state().await.ok().flatten();
+        let (root_task_id, canonical, receipt, paused, uncollected_children) = {
+            let state = self.state.lock().await;
+            let (root_task_id, canonical) = state.rencrow_completion_state.as_ref()?;
+            (
+                root_task_id.clone(),
+                canonical.clone(),
+                state.rencrow_completion_last_persisted_snapshot.clone(),
+                state.rencrow_completion_paused,
+                state.rencrow_completion_uncollected_children.clone(),
+            )
+        };
+        let Ok(contract) = super::completion_review::project_completion_state(&canonical) else {
+            let current = self
+                .completion_observation_is_current(
+                    &root_task_id,
+                    &canonical,
+                    receipt.as_ref(),
+                    paused,
+                    &uncollected_children,
+                    latest_task_state.as_ref(),
+                )
+                .await;
+            return Some(if current {
+                "Completion state cannot be projected; review scope remains unresolved.".into()
+            } else {
+                "Completion changed during review freshness checks; the current review scope is unverified.".into()
+            });
+        };
+        let has_adopted_review = contract.units.iter().any(|unit| {
+            unit.kind == codex_history::task_context::CompletionUnitKind::Review
+                && unit.status == codex_history::task_context::UnitStatus::Done
+        });
+        if !has_adopted_review {
+            return if self
+                .completion_observation_is_current(
+                    &root_task_id,
+                    &canonical,
+                    receipt.as_ref(),
+                    paused,
+                    &uncollected_children,
+                    latest_task_state.as_ref(),
+                )
+                .await
+            {
+                None
+            } else {
+                Some("Completion changed during review freshness checks; the current review scope is unverified.".into())
+            };
+        }
+        let Some(latest_task_state) = latest_task_state else {
+            let current = self
+                .completion_observation_is_current(
+                    &root_task_id,
+                    &canonical,
+                    receipt.as_ref(),
+                    paused,
+                    &uncollected_children,
+                    /*expected_task_state*/ None,
+                )
+                .await;
+            return Some(if current {
+                "Current accepted task receipts are unavailable; review scope cannot be verified."
+                    .into()
+            } else {
+                "Completion changed during review freshness checks; the current review scope is unverified.".into()
+            });
+        };
+        if latest_task_state.boundary.root_task_id != root_task_id {
+            let current = self
+                .completion_observation_is_current(
+                    &root_task_id,
+                    &canonical,
+                    receipt.as_ref(),
+                    paused,
+                    &uncollected_children,
+                    Some(&latest_task_state),
+                )
+                .await;
+            return Some(if current {
+                "Current accepted task receipts belong to a different completion root; review completion remains unresolved.".into()
+            } else {
+                "Completion changed during review freshness checks; the current review scope is unverified.".into()
+            });
+        }
+        let legacy_receipt = receipt
+            .as_ref()
+            .filter(|receipt| receipt.version == 1 && receipt.root_task_id == root_task_id);
+        let current_fingerprints = self
+            .current_completion_review_artifact_fingerprints(
+                &contract,
+                &latest_task_state.completed,
+            )
+            .await;
+        let stale = contract.units.iter().find(|unit| {
+            unit.kind == codex_history::task_context::CompletionUnitKind::Review
+                && unit.status == codex_history::task_context::UnitStatus::Done
+                && !completion_unit_obligation_is_satisfied(
+                    &contract,
+                    unit,
+                    &root_task_id,
+                    legacy_receipt,
+                    &latest_task_state.completed,
+                    &current_fingerprints,
+                )
+        });
+        let Some(stale) = stale else {
+            return if self
+                .completion_observation_is_current(
+                    &root_task_id,
+                    &canonical,
+                    receipt.as_ref(),
+                    paused,
+                    &uncollected_children,
+                    Some(&latest_task_state),
+                )
+                .await
+            {
+                None
+            } else {
+                Some("Completion changed during review freshness checks; the current review scope is unverified.".into())
+            };
+        };
+        let mut current_leaf = stale;
+        for _ in 0..contract.units.len() {
+            let mut successors = contract.units.iter().filter(|unit| {
+                unit.review_revalidation_of.as_deref() == Some(current_leaf.id.as_str())
+                    && unit.status != codex_history::task_context::UnitStatus::Cancelled
+            });
+            let Some(successor) = successors.next() else {
+                break;
+            };
+            if successors.next().is_some() {
+                break;
+            }
+            current_leaf = successor;
+            if current_leaf.status != codex_history::task_context::UnitStatus::Done
+                || completion_unit_obligation_is_satisfied(
+                    &contract,
+                    current_leaf,
+                    &root_task_id,
+                    legacy_receipt,
+                    &latest_task_state.completed,
+                    &current_fingerprints,
+                )
+            {
+                break;
+            }
+        }
+        let reason = match current_leaf.status {
+            codex_history::task_context::UnitStatus::Failed => format!(
+                "Review {} is the failed current revalidation of historical obligation {}; retry only this exact failed attempt through plan_review.",
+                current_leaf.id, stale.id
+            ),
+            codex_history::task_context::UnitStatus::Running
+            | codex_history::task_context::UnitStatus::Blocked => format!(
+                "Review {} is the unresolved current revalidation of historical obligation {}; resolve this exact attempt before planning a replacement.",
+                current_leaf.id, stale.id
+            ),
+            codex_history::task_context::UnitStatus::Planned
+            | codex_history::task_context::UnitStatus::Ready => format!(
+                "Review {} is the planned current revalidation of historical obligation {}; complete and adopt it.",
+                current_leaf.id, stale.id
+            ),
+            _ if current_leaf.id != stale.id => format!(
+                "Review {} remains historical for the current accepted artifact or condition definitions; add a new Planned review with review_revalidation_of set to {} through Update.",
+                current_leaf.id, current_leaf.id
+            ),
+            _ => format!(
+                "Review {} remains historical for the current accepted artifact or condition definitions; add a new Planned review with review_revalidation_of set to {} through Update.",
+                stale.id, stale.id
+            ),
+        };
+        if !self
+            .completion_observation_is_current(
+                &root_task_id,
+                &canonical,
+                receipt.as_ref(),
+                paused,
+                &uncollected_children,
+                Some(&latest_task_state),
+            )
+            .await
+        {
+            return Some("Completion changed during review freshness checks; the current review scope is unverified.".into());
+        }
+        Some(reason)
+    }
+
+    pub(crate) async fn autonomous_completion_pending(&self) -> bool {
+        let latest_task_state = self.latest_rencrow_task_state().await.ok().flatten();
+        let (root_task_id, canonical, snapshot_receipt, paused, uncollected_child_ids) = {
+            let state = self.state.lock().await;
+            let Some((root_task_id, canonical)) = state.rencrow_completion_state.as_ref() else {
+                return false;
+            };
+            (
+                root_task_id.clone(),
+                canonical.clone(),
+                state.rencrow_completion_last_persisted_snapshot.clone(),
+                state.rencrow_completion_paused,
+                state.rencrow_completion_uncollected_children.clone(),
+            )
+        };
+        if paused || canonical.paused {
+            return false;
+        }
+        let accepted_tasks = latest_task_state
+            .as_ref()
+            .filter(|latest| latest.boundary.root_task_id == root_task_id)
+            .map(|latest| latest.completed.clone())
+            .unwrap_or_default();
+        let Ok(contract) = super::completion_review::project_completion_state(&canonical) else {
+            return self
+                .completion_observation_is_current(
+                    &root_task_id,
+                    &canonical,
+                    snapshot_receipt.as_ref(),
+                    paused,
+                    &uncollected_child_ids,
+                    latest_task_state.as_ref(),
+                )
+                .await;
+        };
+        let legacy_receipt = snapshot_receipt
+            .as_ref()
+            .filter(|receipt| receipt.version == 1 && receipt.root_task_id == root_task_id);
+        let current_fingerprints = self
+            .current_completion_review_artifact_fingerprints(&contract, &accepted_tasks)
+            .await;
+        let open_conditions = contract.conditions.iter().any(|condition| {
+            condition.status != codex_history::task_context::AcceptanceStatus::Satisfied
+                && condition.status != codex_history::task_context::AcceptanceStatus::Waived
+        });
+        let unfinished_units = contract.units.iter().any(|unit| {
+            !completion_unit_obligation_is_satisfied(
+                &contract,
+                unit,
+                &root_task_id,
+                legacy_receipt,
+                &accepted_tasks,
+                &current_fingerprints,
+            )
+        });
+        let pending = (open_conditions || unfinished_units || !uncollected_child_ids.is_empty())
+            && contract.blocker.is_none();
+        self.completion_observation_is_current(
+            &root_task_id,
+            &canonical,
+            snapshot_receipt.as_ref(),
+            paused,
+            &uncollected_child_ids,
+            latest_task_state.as_ref(),
+        )
+        .await
+            && pending
+    }
+
+    pub(crate) async fn autonomous_completion_is_complete(&self) -> bool {
+        let Some(latest_task_state) = self.latest_rencrow_task_state().await.ok().flatten() else {
+            return false;
+        };
+        let (root_task_id, canonical, snapshot_receipt, paused, uncollected_child_ids) = {
+            let state = self.state.lock().await;
+            if state.rencrow_completion_paused
+                || !state.rencrow_completion_uncollected_children.is_empty()
+            {
+                return false;
+            }
+            let Some((root_task_id, canonical)) = state.rencrow_completion_state.as_ref() else {
+                return false;
+            };
+            (
+                root_task_id.clone(),
+                canonical.clone(),
+                state.rencrow_completion_last_persisted_snapshot.clone(),
+                canonical.paused,
+                state.rencrow_completion_uncollected_children.clone(),
+            )
+        };
+        if paused
+            || !uncollected_child_ids.is_empty()
+            || latest_task_state.boundary.root_task_id != root_task_id
+        {
+            return false;
+        }
+        let Ok(contract) = super::completion_review::project_completion_state(&canonical) else {
+            return false;
+        };
+        let legacy_receipt = snapshot_receipt
+            .as_ref()
+            .filter(|receipt| receipt.version == 1 && receipt.root_task_id == root_task_id);
+        let current_fingerprints = self
+            .current_completion_review_artifact_fingerprints(
+                &contract,
+                &latest_task_state.completed,
+            )
+            .await;
+        let completion_state_is_settled = !contract.paused
+            && contract.blocker.is_none()
+            && contract.conditions.iter().all(|condition| {
+                matches!(
+                    condition.status,
+                    codex_history::task_context::AcceptanceStatus::Satisfied
+                        | codex_history::task_context::AcceptanceStatus::Waived
+                )
+            })
+            && contract.units.iter().all(|unit| {
+                completion_unit_obligation_is_satisfied(
+                    &contract,
+                    unit,
+                    &root_task_id,
+                    legacy_receipt,
+                    &latest_task_state.completed,
+                    &current_fingerprints,
+                )
+            });
+        let completion_state_is_settled = completion_state_is_settled
+            && !self
+                .autonomous_completion_has_unresolved_runtime_work()
+                .await;
+        completion_state_is_settled
+            && self
+                .completion_observation_is_current(
+                    &root_task_id,
+                    &canonical,
+                    snapshot_receipt.as_ref(),
+                    paused,
+                    &uncollected_child_ids,
+                    Some(&latest_task_state),
+                )
+                .await
+    }
+
+    pub(crate) async fn autonomous_completion_plan_review_due(&self) -> bool {
+        let state = self.state.lock().await;
+        let Some((_, contract)) = state.rencrow_completion_state.as_ref() else {
+            return false;
+        };
+        if contract.paused || contract.blocker.is_some() {
+            return false;
+        }
+        let two_units = contract.units_completed_since_review >= 2;
+        let thirty_minutes = contract
+            .plan_review_at
+            .is_some_and(|at| chrono::Utc::now().timestamp().saturating_sub(at) >= 30 * 60);
+        two_units || thirty_minutes
+    }
+
+    pub(crate) async fn note_autonomous_completion_unit_accepted(&self) {
+        {
+            let mut state = self.state.lock().await;
+            let Some((_, contract)) = state.rencrow_completion_state.as_mut() else {
+                return;
+            };
+            contract.units_completed_since_review =
+                contract.units_completed_since_review.saturating_add(1);
+            contract.activity_at = Some(chrono::Utc::now().timestamp());
+        }
+        if let Err(error) = self.persist_autonomous_completion_snapshot().await {
+            tracing::error!(%error, "failed to persist accepted completion unit count");
+            self.pause_autonomous_completion().await;
+        }
+    }
+
+    async fn import_legacy_failed_review_attempt(
+        &self,
+        root_task_id: &str,
+        unit_id: &str,
+        expected_attempt_id: &str,
+        latest: &codex_history::task_context::StoredTaskState,
+    ) -> Result<
+        (
+            codex_history::task_context::CompletionReviewAttempt,
+            codex_history::task_context::CompletionReviewSnapshotRef,
+        ),
+        String,
+    > {
+        if self.live_thread().is_none() {
+            return Err("legacy retry import requires a live durable parent thread".into());
+        }
+        let (legacy_contract_revision, legacy_unit) = self
+            .autonomous_completion_current_state()
+            .await
+            .filter(|(root, _)| root == root_task_id)
+            .and_then(|(_, contract)| {
+                contract
+                    .units
+                    .iter()
+                    .find(|unit| unit.id == unit_id)
+                    .cloned()
+                    .map(|unit| (contract.contract_revision, unit))
+            })
+            .ok_or_else(|| "legacy retry obligation disappeared before import".to_string())?;
+        let evidence = legacy_unit
+            .review_evidence
+            .as_ref()
+            .ok_or_else(|| "legacy retry has no persisted reviewer evidence".to_string())?;
+        if legacy_unit.kind != codex_history::task_context::CompletionUnitKind::Review
+            || legacy_unit.status != codex_history::task_context::UnitStatus::Failed
+            || legacy_unit.review_state.is_some()
+            || legacy_unit.review_launch.is_some()
+            || evidence.terminal_status
+                != Some(codex_history::task_context::CompletionReviewTerminalStatus::Failed)
+            || evidence.reviewer_turn_id.trim().is_empty()
+            || evidence.reviewer_turn_id.starts_with("pending-")
+            || evidence.spawn_call_id.trim().is_empty()
+            || evidence.spawn_call_id != expected_attempt_id
+            || evidence.reviewer_role.trim().is_empty()
+            || evidence.wait_result_ref.is_some() != evidence.wait_call_id.is_some()
+            || evidence
+                .deadline_unix_ms
+                .is_some_and(|deadline| deadline <= 0)
+        {
+            return Err("legacy review is not an exact failed host-bound attempt".into());
+        }
+        let accepted = latest
+            .completed
+            .get(&evidence.target_task_id)
+            .filter(|receipt| {
+                receipt.revision == evidence.target_task_revision
+                    && receipt.artifact_ref == evidence.target_artifact_ref
+            })
+            .ok_or_else(|| {
+                "legacy retry accepted target changed since the failed attempt".to_string()
+            })?;
+        let target = legacy_unit
+            .review_target
+            .as_ref()
+            .ok_or_else(|| "legacy retry obligation has no declared target".to_string())?;
+        if target.task_id != evidence.target_task_id
+            || target.task_revision != evidence.target_task_revision
+            || accepted.artifact_ref != evidence.target_artifact_ref
+        {
+            return Err("legacy retry target does not match its accepted task receipt".into());
+        }
+        if self
+            .current_completion_review_target_ref(
+                &evidence.target_task_id,
+                evidence.target_task_revision,
+            )
+            .await?
+            != evidence.target_artifact_ref
+        {
+            return Err("legacy retry target artifact changed after its accepted revision".into());
+        }
+        let reviewer_thread_id =
+            codex_protocol::ThreadId::try_from(evidence.reviewer_thread_id.as_str())
+                .map_err(|_| "legacy retry reviewer thread id is invalid".to_string())?;
+        {
+            let state = self.state.lock().await;
+            if state
+                .rencrow_completion_uncollected_children
+                .contains(&evidence.reviewer_thread_id)
+            {
+                return Err("legacy retry still has an uncollected reviewer child".into());
+            }
+        }
+        self.services
+            .agent_control
+            .validate_completion_review_identity(
+                self.thread_id,
+                reviewer_thread_id,
+                &evidence.reviewer_role,
+            )
+            .await?;
+        let (observed_turn, observed_status) = self
+            .services
+            .agent_control
+            .get_agent_status_generation(reviewer_thread_id)
+            .await
+            .map_err(|error| format!("legacy reviewer runtime status is unavailable: {error}"))?;
+        if observed_turn.as_deref() != Some(evidence.reviewer_turn_id.as_str())
+            || !matches!(
+                observed_status,
+                codex_protocol::protocol::AgentStatus::Errored(_)
+                    | codex_protocol::protocol::AgentStatus::Shutdown
+                    | codex_protocol::protocol::AgentStatus::Completed(None)
+            )
+        {
+            return Err(
+                "legacy reviewer is not the same currently resolved terminal generation".into(),
+            );
+        }
+
+        // Refresh only the existing v1 snapshot before importing it; restore/read alone
+        // never changes schema version or grants retry authority.
+        self.persist_autonomous_completion_snapshot().await?;
+        let expected_binding = crate::state::PersistedLegacyReviewBinding {
+            contract_revision: legacy_contract_revision,
+            status: legacy_unit.status,
+            review_target: legacy_unit.review_target.clone(),
+            condition_refs: legacy_unit.condition_refs.clone(),
+            depends_on: legacy_unit.depends_on.clone(),
+            evidence: Some(evidence.clone()),
+        };
+        let imported_from = self
+            .persisted_legacy_review_snapshot_ref(root_task_id, unit_id, &expected_binding)
+            .await
+            .ok_or_else(|| {
+                "legacy retry requires the exact persisted v1 failure snapshot".to_string()
+            })?;
+        let terminal_source = if evidence.wait_result_ref.is_none() {
+            let proof = self
+                .services
+                .agent_control
+                .persisted_completion_review_abort_evidence(
+                    self.thread_id,
+                    reviewer_thread_id,
+                    &evidence.reviewer_turn_id,
+                    &evidence.reviewer_role,
+                )
+                .await?;
+            super::completion_review_deadline::terminal_source_from_abort(&proof)
+                .ok_or_else(|| "legacy ReviewEnded proof omitted its exact turn id".to_string())?
+        } else {
+            codex_history::task_context::CompletionReviewTerminalSource {
+                status: codex_history::task_context::CompletionReviewTerminalStatus::Failed,
+                event: None,
+            }
+        };
+        let contract = self
+            .autonomous_completion_current_state()
+            .await
+            .filter(|(root, _)| root == root_task_id)
+            .map(|(_, contract)| contract)
+            .ok_or_else(|| {
+                "completion contract disappeared during legacy retry import".to_string()
+            })?;
+        let conditions_sha256 = super::completion_review::completion_review_conditions_sha256(
+            &contract,
+            &legacy_unit.condition_refs,
+        )?;
+        Ok((
+            codex_history::task_context::CompletionReviewAttempt {
+                attempt_id: evidence.spawn_call_id.clone(),
+                contract_revision: legacy_contract_revision,
+                condition_refs: legacy_unit.condition_refs.clone(),
+                conditions_sha256,
+                status: codex_history::task_context::CompletionReviewAttemptStatus::Failed,
+                launch_unknown_reason: None,
+                consumed_retry_authorization: None,
+                imported_from: Some(imported_from.clone()),
+                reviewer_thread_id: Some(evidence.reviewer_thread_id.clone()),
+                reviewer_turn_id: Some(evidence.reviewer_turn_id.clone()),
+                reviewer_role: evidence.reviewer_role.clone(),
+                reviewer_model: None,
+                target_task_id: evidence.target_task_id.clone(),
+                target_task_revision: evidence.target_task_revision,
+                target_artifact_ref: evidence.target_artifact_ref.clone(),
+                deadline_unix_ms: evidence.deadline_unix_ms,
+                deadline_escalation: evidence.deadline_escalation.clone(),
+                deadline_safety_fingerprint: evidence.deadline_safety_fingerprint.clone(),
+                terminal_source: Some(terminal_source),
+                wait_result_ref: evidence.wait_result_ref.clone(),
+                wait_call_id: evidence.wait_call_id.clone(),
+                adoption_reason: None,
+            },
+            imported_from,
+        ))
+    }
+
+    pub(crate) async fn record_autonomous_plan_review(
+        &self,
+        root_task_id: &str,
+        invocation_call_id: &str,
+        previous_plan: String,
+        revised_plan: String,
+        reason: String,
+        retry: Option<super::completion_review::CompletionReviewRetryRequest>,
+    ) -> Result<(), String> {
+        if previous_plan.trim().is_empty()
+            || revised_plan.trim().is_empty()
+            || reason.trim().is_empty()
+            || previous_plan == revised_plan
+        {
+            return Err(
+                "plan review requires distinct non-empty old and new plans with a reason".into(),
+            );
+        }
+        if invocation_call_id.trim().is_empty() {
+            return Err("plan review requires the host invocation call id".into());
+        }
+        if let Some(retry) = retry.as_ref()
+            && (retry.invocation_call_id != invocation_call_id
+                || retry.previous_plan != previous_plan
+                || retry.revised_plan != revised_plan
+                || retry.reason != reason)
+        {
+            return Err("retry request does not match this explicit plan-review invocation".into());
+        }
+        let _review_guard = self.completion_review_owner_guard().await;
+        let mut legacy_retry_import = None;
+        let (latest_task_state, retry_previous_ref) = if let Some(retry) = retry.as_ref() {
+            let latest = self
+                .latest_rencrow_task_state()
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "retry target has no accepted task receipts".to_string())?;
+            if latest.boundary.root_task_id != root_task_id {
+                return Err("retry task receipts belong to a different completion root".into());
+            }
+            let contract = self
+                .autonomous_completion_current_state()
+                .await
+                .filter(|(root, _)| root == root_task_id)
+                .map(|(_, contract)| contract)
+                .ok_or_else(|| "retry completion contract disappeared".to_string())?;
+            let retry_unit = contract
+                .units
+                .iter()
+                .find(|unit| unit.id == retry.unit_id)
+                .ok_or_else(|| "retry obligation unit does not exist".to_string())?;
+            if let Some(attempt) = retry_unit
+                .review_state
+                .as_ref()
+                .and_then(|review| review.active_attempt.as_ref())
+                .filter(|attempt| attempt.attempt_id == retry.expected_attempt_id)
+            {
+                let receipt = latest
+                    .completed
+                    .get(&attempt.target_task_id)
+                    .filter(|receipt| receipt.revision == attempt.target_task_revision)
+                    .filter(|receipt| receipt.artifact_ref == attempt.target_artifact_ref)
+                    .ok_or_else(|| {
+                        "retry accepted target has changed since the failed attempt".to_string()
+                    })?;
+                let _ = receipt;
+                if attempt.reviewer_thread_id.is_none() || attempt.reviewer_turn_id.is_none() {
+                    return Err("retry requires the exact bound failed child generation".into());
+                }
+                attempt.terminal_source.as_ref().ok_or_else(|| {
+                    "retry requires a recorded exact terminal failure fact".to_string()
+                })?;
+                let reference = self
+                    .persisted_review_attempt_snapshot_ref(root_task_id, &retry.unit_id, attempt)
+                    .await?
+                    .ok_or_else(|| {
+                        "retry authorization requires the exact persisted failed-attempt snapshot"
+                            .to_string()
+                    })?;
+                (Some(latest), Some(reference))
+            } else if retry_unit.review_state.is_none() {
+                let (attempt, reference) = self
+                    .import_legacy_failed_review_attempt(
+                        root_task_id,
+                        &retry.unit_id,
+                        &retry.expected_attempt_id,
+                        &latest,
+                    )
+                    .await?;
+                legacy_retry_import = Some(attempt);
+                (Some(latest), Some(reference))
+            } else {
+                return Err(
+                    "retry request does not match the active or importable legacy attempt".into(),
+                );
+            }
+        } else {
+            (None, None)
+        };
+        let now = chrono::Utc::now().timestamp();
+        let prior_completion_state = {
+            let mut state = self.state.lock().await;
+            let uncollected_children = state.rencrow_completion_uncollected_children.clone();
+            let (active_root, contract) = state
+                .rencrow_completion_state
+                .as_mut()
+                .ok_or_else(|| "no host completion contract is registered".to_string())?;
+            if active_root != root_task_id {
+                return Err("plan review root does not match the registered contract".into());
+            }
+            let retry_owns_current_blocker = retry.as_ref().is_some_and(|retry| {
+                contract.blocker.as_ref().is_some_and(|blocker| {
+                    blocker.review_owner.as_ref().is_some_and(|owner| {
+                        owner.unit_id == retry.unit_id
+                            && owner.attempt_id == retry.expected_attempt_id
+                    })
+                })
+            });
+            if contract.paused || (contract.blocker.is_some() && !retry_owns_current_blocker) {
+                return Err(
+                    "cannot review a paused or externally blocked completion contract".into(),
+                );
+            }
+            if retry.is_none()
+                && contract.units_completed_since_review < 2
+                && contract
+                    .plan_review_at
+                    .is_none_or(|at| now.saturating_sub(at) < 30 * 60)
+            {
+                return Err("plan review threshold has not been reached".into());
+            }
+            let host_previous_plan = contract
+                .next_action
+                .as_deref()
+                .unwrap_or("No plan recorded");
+            if host_previous_plan != previous_plan {
+                return Err("previous plan does not match the host-registered next action".into());
+            }
+            let prior_completion_state = (active_root.clone(), contract.clone());
+            if let Some(retry) = retry.as_ref() {
+                let unit_index = contract
+                    .units
+                    .iter()
+                    .position(|unit| unit.id == retry.unit_id)
+                    .ok_or_else(|| "retry obligation unit does not exist".to_string())?;
+                let current_conditions_sha256 =
+                    super::completion_review::completion_review_conditions_sha256(
+                        contract,
+                        &contract.units[unit_index].condition_refs,
+                    )?;
+                let current_contract_revision = contract.contract_revision;
+                let imported_attempt = legacy_retry_import.take();
+                let unit = &contract.units[unit_index];
+                let existing_attempt = contract.units[unit_index]
+                    .review_state
+                    .as_ref()
+                    .and_then(|review_state| review_state.active_attempt.as_ref());
+                let attempt = imported_attempt
+                    .as_ref()
+                    .or(existing_attempt)
+                    .ok_or_else(|| {
+                        "retry obligation has no exact failed attempt to authorize".to_string()
+                    })?;
+                let latest = latest_task_state.as_ref().ok_or_else(|| {
+                    "retry target task state is unavailable; no retry was authorized".to_string()
+                })?;
+                let receipt = latest
+                    .completed
+                    .get(&attempt.target_task_id)
+                    .filter(|receipt| receipt.revision == attempt.target_task_revision);
+                let old_thread_uncollected = attempt
+                    .reviewer_thread_id
+                    .as_ref()
+                    .is_some_and(|thread| uncollected_children.contains(thread));
+                if unit.kind != codex_history::task_context::CompletionUnitKind::Review
+                    || attempt.attempt_id != retry.expected_attempt_id
+                    || attempt.status
+                        != codex_history::task_context::CompletionReviewAttemptStatus::Failed
+                    || unit.status != codex_history::task_context::UnitStatus::Failed
+                    || attempt.contract_revision > current_contract_revision
+                    || attempt.condition_refs != unit.condition_refs
+                    || attempt.conditions_sha256 != current_conditions_sha256
+                    || attempt.terminal_source.as_ref().is_none_or(|source| {
+                        source.status
+                            != codex_history::task_context::CompletionReviewTerminalStatus::Failed
+                            || (source.event.is_none()
+                                && (attempt.wait_result_ref.is_none()
+                                    || attempt.wait_call_id.is_none()))
+                    })
+                    || contract.units[unit_index]
+                        .review_state
+                        .as_ref()
+                        .is_some_and(|review_state| review_state.retry_authorization.is_some())
+                    || receipt
+                        .is_none_or(|receipt| receipt.artifact_ref != attempt.target_artifact_ref)
+                    || old_thread_uncollected
+                    || (imported_attempt.is_some()
+                        && (contract.units[unit_index].review_state.is_some()
+                            || contract.units[unit_index]
+                                .review_evidence
+                                .as_ref()
+                                .is_none_or(|evidence| {
+                                    evidence.spawn_call_id != attempt.attempt_id
+                                        || evidence.reviewer_thread_id
+                                            != attempt
+                                                .reviewer_thread_id
+                                                .as_deref()
+                                                .unwrap_or_default()
+                                        || evidence.reviewer_turn_id
+                                            != attempt
+                                                .reviewer_turn_id
+                                                .as_deref()
+                                                .unwrap_or_default()
+                                })))
+                {
+                    return Err("retry requires the exact failed attempt, unchanged accepted target, no unresolved child effects, and no existing grant".into());
+                }
+                let unit = &mut contract.units[unit_index];
+                if let Some(imported_attempt) = imported_attempt {
+                    unit.review_state = Some(codex_history::task_context::CompletionReviewState {
+                        version: 1,
+                        obligation_unit_id: unit.id.clone(),
+                        active_attempt: Some(imported_attempt),
+                        historical_failure: None,
+                        retry_reservation_prior_historical_failure: None,
+                        previous_attempt_ref: retry_previous_ref.clone(),
+                        retry_authorization: Some(super::completion_review::retry_authorization(
+                            retry,
+                        )),
+                        withdrawal: None,
+                        revalidation: None,
+                    });
+                } else if let Some(review_state) = unit.review_state.as_mut() {
+                    review_state.previous_attempt_ref = retry_previous_ref.clone();
+                    review_state.retry_authorization =
+                        Some(super::completion_review::retry_authorization(retry));
+                }
+                if retry_owns_current_blocker {
+                    contract.blocker = None;
+                }
+            }
+            contract
+                .plan_reviews
+                .push(codex_history::task_context::PlanReviewRecord {
+                    at: now,
+                    previous_plan,
+                    revised_plan: revised_plan.clone(),
+                    reason,
+                });
+            contract.next_action = Some(revised_plan);
+            contract.units_completed_since_review = 0;
+            contract.plan_review_at = Some(now);
+            contract.activity_at = Some(now);
+            prior_completion_state
+        };
+        if let Err(error) = self.persist_autonomous_completion_snapshot().await {
+            let (root, mut previous) = prior_completion_state;
+            previous.paused = true;
+            let mut state = self.state.lock().await;
+            state.rencrow_completion_state = Some((root, previous));
+            state.rencrow_completion_paused = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn autonomous_completion_has_unresolved_work(
+        &self,
+        source: &codex_protocol::protocol::SessionSource,
+    ) -> bool {
+        if !self
+            .services
+            .unified_exec_manager
+            .list_processes()
+            .await
+            .is_empty()
+        {
+            return true;
+        }
+        if !self.services.agent_control.has_registered_agents() {
+            return false;
+        }
+        self.services
+            .agent_control
+            .list_agents(source, None)
+            .await
+            .map(|agents| {
+                agents.iter().any(|agent| {
+                    matches!(
+                        agent.status,
+                        codex_protocol::protocol::AgentStatus::PendingInit
+                            | codex_protocol::protocol::AgentStatus::Running
+                            | codex_protocol::protocol::AgentStatus::Interrupted
+                    )
+                })
+            })
+            .unwrap_or(true)
+    }
+
+    pub(crate) async fn autonomous_completion_paused(&self) -> bool {
+        let state = self.state.lock().await;
+        state.rencrow_completion_paused
+            || state
+                .rencrow_completion_state
+                .as_ref()
+                .is_some_and(|(_, contract)| contract.paused)
+    }
+
+    pub(crate) async fn autonomous_completion_previous_turn_id(&self) -> Option<String> {
+        self.state.lock().await.last_started_turn_id.clone()
+    }
+
+    pub(crate) async fn autonomous_completion_cold_resume_turn_id(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        state
+            .rencrow_last_history_turn_completed
+            .then(|| state.last_started_turn_id.clone())
+            .flatten()
+    }
+
+    pub(crate) async fn autonomous_completion_current_state(
+        &self,
+    ) -> Option<(String, codex_history::task_context::CompletionState)> {
+        let (root, contract) = self.state.lock().await.rencrow_completion_state.clone()?;
+        Some((
+            root,
+            super::completion_review::project_completion_state(&contract).ok()?,
+        ))
+    }
+
+    pub(crate) fn autonomous_completion_action_digest(
+        contract: &codex_history::task_context::CompletionState,
+    ) -> String {
+        let failed_approaches = contract
+            .failed_approaches
+            .iter()
+            .map(|approach| {
+                serde_json::json!({
+                    "cause": &approach.cause,
+                    "next_action": &approach.next_action,
+                })
+            })
+            .collect::<Vec<_>>();
+        codex_history::compaction_candidate::digest(&serde_json::json!({
+            "contract_revision": contract.contract_revision,
+            "conditions": &contract.conditions,
+            "units": &contract.units,
+            "current_unit": &contract.current_unit,
+            "failed_approaches": failed_approaches,
+            "blocker": &contract.blocker,
+            "next_action": &contract.next_action,
+        }))
+        .unwrap_or_else(|_| "invalid-action-state".to_string())
+    }
+
+    pub(crate) async fn autonomous_completion_has_unresolved_runtime_work(&self) -> bool {
+        let source = self
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .session_source
+            .clone();
+        self.autonomous_completion_has_unresolved_work(&source)
+            .await
+    }
+
+    pub(crate) async fn stop_completion_recovery_task_for_teardown(&self) {
+        let observer = self
+            .state
+            .lock()
+            .await
+            .rencrow_completion_recovery_task
+            .take();
+        if let Some(observer) = observer {
+            observer.abort();
+            let _ = observer.await;
+        }
+    }
+
+    pub(crate) async fn autonomous_completion_is_parent_session(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .session_source
+            .is_non_root_agent()
+    }
+
+    pub(crate) async fn mark_autonomous_completion_bootstrap(
+        &self,
+        turn_id: &str,
+    ) -> Option<String> {
+        if self.state.lock().await.rencrow_completion_state.is_some() {
+            return None;
+        }
+        let root_task_id = if let Some(scope) = self.active_task_scope().await {
+            Some(scope.root_task_id)
+        } else {
+            self.latest_rencrow_task_state()
+                .await
+                .ok()
+                .flatten()
+                .filter(|state| state.boundary.current_task_id.is_some())
+                .map(|state| state.boundary.root_task_id)
+        }?;
+        let mut state = self.state.lock().await;
+        if state.rencrow_completion_state.is_some()
+            || !state
+                .rencrow_completion_bootstrap_turn_ids
+                .insert(turn_id.to_owned())
+        {
+            return None;
+        }
+        Some(root_task_id)
+    }
+
+    pub(crate) async fn mark_autonomous_completion_turn(&self, turn_id: String) -> bool {
+        let mut state = self.state.lock().await;
+        if state.rencrow_completion_paused
+            || !state
+                .rencrow_completion_state
+                .as_ref()
+                .is_some_and(|(_, contract)| {
+                    !contract.paused
+                        && contract.blocker.is_none()
+                        && contract.conditions.iter().any(|condition| {
+                            condition.status
+                                != codex_history::task_context::AcceptanceStatus::Satisfied
+                                && condition.status
+                                    != codex_history::task_context::AcceptanceStatus::Waived
+                        })
+                })
+        {
+            return false;
+        }
+        state.rencrow_autonomous_turn_ids.insert(turn_id)
+    }
+
+    pub(crate) async fn is_autonomous_completion_turn(&self, turn_id: &str) -> bool {
+        self.state
+            .lock()
+            .await
+            .rencrow_autonomous_turn_ids
+            .contains(turn_id)
+    }
+
+    pub(crate) async fn mark_autonomous_completion_continued(
+        &self,
+        turn_id: &str,
+        host_event_key: &str,
+    ) -> bool {
+        {
+            let mut state = self.state.lock().await;
+            if state.rencrow_completion_paused
+                || state.rencrow_completion_state.is_none()
+                || state
+                    .rencrow_completion_state
+                    .as_ref()
+                    .is_some_and(|(_, contract)| {
+                        contract.paused
+                            || contract
+                                .consumed_host_events
+                                .iter()
+                                .any(|event| event == host_event_key)
+                    })
+            {
+                return false;
+            }
+            state.rencrow_completion_continued_for_turn = Some(turn_id.to_owned());
+            if let Some((_, contract)) = state.rencrow_completion_state.as_mut() {
+                contract
+                    .consumed_host_events
+                    .push(host_event_key.to_owned());
+            }
+        }
+        if let Err(error) = self.persist_autonomous_completion_snapshot().await {
+            tracing::error!(%error, "failed to persist consumed autonomous completion event");
+            self.pause_autonomous_completion().await;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) async fn pause_autonomous_completion(&self) {
+        {
+            let mut state = self.state.lock().await;
+            state.rencrow_completion_paused = true;
+            if let Some((_, contract)) = state.rencrow_completion_state.as_mut() {
+                contract.paused = true;
+            }
+        }
+        if let Err(error) = self.persist_autonomous_completion_snapshot().await {
+            tracing::error!(%error, "failed to persist autonomous completion pause");
+        }
+    }
+
+    pub(crate) async fn resume_autonomous_completion_from_user_turn(&self) -> Result<bool, String> {
+        {
+            let mut state = self.state.lock().await;
+            let Some((_, contract)) = state.rencrow_completion_state.as_mut() else {
+                return Ok(false);
+            };
+            contract.paused = false;
+            state.rencrow_completion_paused = false;
+            state.rencrow_completion_resume_generation =
+                state.rencrow_completion_resume_generation.saturating_add(1);
+        }
+        if let Err(error) = self.persist_autonomous_completion_snapshot().await {
+            self.pause_autonomous_completion().await;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn begin_task_scope(
+        &self,
+        root_task_id: String,
+        task_id: String,
+        task_revision: u64,
+        begin_call_id: String,
+        allow_unfinished_root_rebind: bool,
+    ) -> Result<crate::state::ActiveTaskScope, String> {
+        let history_cursor = self.clone_history().await.raw_items().count();
+        let mut state = self.state.lock().await;
+        let requested = crate::state::ActiveTaskScope {
+            root_task_id,
+            task_id,
+            task_revision,
+            begin_call_id,
+            start_history_cursor: history_cursor,
+        };
+        match state.active_task_scope.as_ref() {
+            Some(active)
+                if active.root_task_id == requested.root_task_id
+                    && active.task_id == requested.task_id
+                    && active.task_revision == requested.task_revision =>
+            {
+                // An exact begin replay is idempotent and keeps the original host cursor/call ID.
+                Ok(active.clone())
+            }
+            Some(active)
+                if allow_unfinished_root_rebind
+                    && active.root_task_id == requested.root_task_id
+                    && active.task_id == active.root_task_id =>
+            {
+                if state.pending_task_boundary.is_some() {
+                    return Err(
+                        "cannot start another unit while a task boundary commit is pending".into(),
+                    );
+                }
+                // Root plan lifetime does not own the active execution scope. Preserve its
+                // history and receipts, and move only the cursor for future work.
+                state.active_task_scope = Some(requested.clone());
+                state.rencrow_scope_needs_rebase = false;
+                Ok(requested)
+            }
+            Some(active) => Err(format!(
+                "task scope `{}` revision {} is already active; finish it before beginning `{}` revision {}",
+                active.task_id, active.task_revision, requested.task_id, requested.task_revision
+            )),
+            None => {
+                state.active_task_scope = Some(requested.clone());
+                state.rencrow_scope_needs_rebase = false;
+                Ok(requested)
+            }
+        }
+    }
+
+    pub(crate) async fn validate_task_scope_begin(
+        &self,
+        root_task_id: &str,
+        task_id: &str,
+        task_revision: u64,
+        allow_unfinished_root_rebind: bool,
+    ) -> Result<(), String> {
+        let state = self.state.lock().await;
+        match state.active_task_scope.as_ref() {
+            Some(active)
+                if active.root_task_id == root_task_id
+                    && active.task_id == task_id
+                    && active.task_revision == task_revision =>
+            {
+                Ok(())
+            }
+            Some(active)
+                if allow_unfinished_root_rebind
+                    && active.root_task_id == root_task_id
+                    && active.task_id == active.root_task_id =>
+            {
+                if state.pending_task_boundary.is_some() {
+                    Err("cannot start another unit while a task boundary commit is pending".into())
+                } else {
+                    Ok(())
+                }
+            }
+            Some(active) => Err(format!(
+                "task scope `{}` revision {} is already active; finish it before beginning `{}` revision {}",
+                active.task_id, active.task_revision, task_id, task_revision
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn active_task_scope(&self) -> Option<crate::state::ActiveTaskScope> {
+        let (scope, needs_rebase) = {
+            let state = self.state.lock().await;
+            (
+                state.active_task_scope.clone()?,
+                state.rencrow_scope_needs_rebase,
+            )
+        };
+        if !needs_rebase {
+            return Some(scope);
+        }
+        let history = self.clone_history().await;
+        let begin_index = history.annotated_items().iter().position(|envelope| {
+            matches!(
+                &envelope.item,
+                ResponseItem::FunctionCall { name, call_id, .. }
+                    if name == "task_context_boundary" && call_id == &scope.begin_call_id
+            )
+        })?;
+        let mut state = self.state.lock().await;
+        if let Some(active) = state
+            .active_task_scope
+            .as_mut()
+            .filter(|active| active.begin_call_id == scope.begin_call_id)
+        {
+            active.start_history_cursor = begin_index;
+        } else {
+            return None;
+        }
+        state.rencrow_scope_needs_rebase = false;
+        let scope = state.active_task_scope.clone()?;
+        for attempt in state
+            .task_patch_attempts
+            .values_mut()
+            .filter(|attempt| attempt.scope.begin_call_id == scope.begin_call_id)
+        {
+            attempt.scope.start_history_cursor = begin_index;
+        }
+        Some(scope)
+    }
+
+    pub(crate) async fn task_check_completion_root_id(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        state
+            .active_task_scope
+            .as_ref()
+            .map(|scope| scope.root_task_id.clone())
+            .or_else(|| {
+                state
+                    .rencrow_completion_state
+                    .as_ref()
+                    .map(|(root_task_id, _)| root_task_id.clone())
+            })
+    }
+
+    pub(crate) async fn rebase_active_task_scope_cursor(
+        &self,
+        begin_call_id: &str,
+        start_history_cursor: usize,
+    ) {
+        let mut state = self.state.lock().await;
+        if let Some(scope) = state
+            .active_task_scope
+            .as_mut()
+            .filter(|scope| scope.begin_call_id == begin_call_id)
+        {
+            scope.start_history_cursor = start_history_cursor;
+        }
+    }
+
+    pub(crate) async fn begin_task_patch_attempt(&self, call_id: &str, local_environment: bool) {
+        let mut state = self.state.lock().await;
+        let Some(scope) = state.active_task_scope.clone() else {
+            return;
+        };
+        state.task_patch_attempts.insert(
+            call_id.to_string(),
+            crate::state::TaskPatchAttempt {
+                scope,
+                local_environment,
+                paths: Vec::new(),
+                completed_successfully: false,
+            },
+        );
+    }
+
+    pub(crate) async fn finish_task_patch_attempt(
+        &self,
+        call_id: &str,
+        paths: Vec<std::path::PathBuf>,
+        completed_successfully: bool,
+    ) {
+        let mut state = self.state.lock().await;
+        let Some(attempt) = state.task_patch_attempts.get_mut(call_id) else {
+            return;
+        };
+        attempt.paths = paths;
+        attempt.completed_successfully = completed_successfully;
+    }
+
+    pub(crate) async fn verified_task_patch_call_ids(
+        &self,
+        scope: &crate::state::ActiveTaskScope,
+        workspace_root: &std::path::Path,
+        artifacts: &[crate::task_check::TaskArtifactStamp],
+    ) -> Vec<String> {
+        let root = match std::fs::canonicalize(workspace_root) {
+            Ok(root) => root,
+            Err(_) => return Vec::new(),
+        };
+        let artifact_paths = artifacts
+            .iter()
+            .map(|artifact| artifact.path.clone())
+            .collect::<HashSet<_>>();
+        let state = self.state.lock().await;
+        state
+            .task_patch_attempts
+            .iter()
+            .filter_map(|(call_id, attempt)| {
+                // The history cursor is a mutable projection index that can be rebased
+                // after a checkpoint. Scope identity is the host begin call and task
+                // revision; requiring cursor equality would discard valid patch receipts
+                // recorded before that rebase.
+                if !attempt.scope.same_execution(scope)
+                    || !attempt.local_environment
+                    || !attempt.completed_successfully
+                    || attempt.paths.is_empty()
+                {
+                    return None;
+                }
+                let paths = attempt
+                    .paths
+                    .iter()
+                    .map(|path| {
+                        let canonical = if path.is_absolute() {
+                            std::fs::canonicalize(path).ok()?
+                        } else {
+                            std::fs::canonicalize(root.join(path)).ok()?
+                        };
+                        canonical
+                            .strip_prefix(&root)
+                            .ok()
+                            .map(std::path::Path::to_path_buf)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                if paths.iter().all(|path| {
+                    !path.as_os_str().is_empty()
+                        && path
+                            .components()
+                            .all(|component| matches!(component, std::path::Component::Normal(_)))
+                        && artifact_paths.contains(path)
+                }) {
+                    Some(call_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) async fn latest_task_check_for_scope(
+        &self,
+        task_id: &str,
+        task_revision: u64,
+    ) -> Option<crate::task_check::TaskCheckAttempt> {
+        self.state
+            .lock()
+            .await
+            .task_check_ledger
+            .latest_for_task(task_id, task_revision)
+            .cloned()
+    }
+
+    pub(crate) async fn unresolved_task_check_obligations(
+        &self,
+        scope: &crate::state::ActiveTaskScope,
+    ) -> usize {
+        self.state
+            .lock()
+            .await
+            .task_check_ledger
+            .unresolved_count_for_scope(scope)
+    }
+
+    pub(crate) async fn unresolved_task_check_obligations_for_root(
+        &self,
+        root_task_id: &str,
+    ) -> usize {
+        self.state
+            .lock()
+            .await
+            .task_check_ledger
+            .unresolved_count_for_root(root_task_id)
+    }
+
+    pub(super) async fn task_check_attempt_by_call(
+        &self,
+        call_id: &str,
+    ) -> Option<crate::task_check::TaskCheckAttempt> {
+        self.state
+            .lock()
+            .await
+            .task_check_ledger
+            .attempt_for_call(call_id)
+            .cloned()
+    }
+
+    pub(super) async fn task_evidence_artifact_bytes(
+        &self,
+        evidence: &codex_history::task_context::CompletionEvidenceRef,
+    ) -> Option<std::collections::HashSet<(String, String)>> {
+        let call_id = evidence
+            .artifact_ref
+            .strip_prefix("task-check:")?
+            .rsplit_once(':')?
+            .0;
+        let attempt = self.task_check_attempt_by_call(call_id).await?;
+        let crate::task_check::TaskCheckAttemptStatus::Finished(receipt) = attempt.status else {
+            return None;
+        };
+        if !receipt.succeeded
+            || receipt.exit_code != 0
+            || receipt.task_id != evidence.task_id
+            || receipt.task_revision != evidence.task_revision
+            || receipt.artifact_before != receipt.artifact_after
+        {
+            return None;
+        }
+        Some(
+            receipt
+                .artifact_after
+                .into_iter()
+                .map(|stamp| (stamp.path.to_string_lossy().into_owned(), stamp.sha256))
+                .collect(),
+        )
+    }
+
+    pub(crate) async fn set_pending_task_boundary(
+        &self,
+        pending: crate::state::PendingTaskBoundary,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        if state.pending_task_boundary.is_some() {
+            return Err("a task boundary is already prepared".into());
+        }
+        state.pending_task_boundary = Some(pending);
+        Ok(())
+    }
+
+    pub(crate) async fn pending_task_boundary(&self) -> Option<crate::state::PendingTaskBoundary> {
+        self.state.lock().await.pending_task_boundary.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn begin_task_check(
+        &self,
+        call_id: String,
+        request: crate::task_check::TaskEvidenceRequest,
+        workspace_root: std::path::PathBuf,
+        before: Vec<crate::task_check::TaskArtifactStamp>,
+    ) {
+        self.begin_task_check_with_obligation(call_id, request, workspace_root, before, None)
+            .await;
+    }
+
+    pub(crate) async fn begin_task_check_with_obligation(
+        &self,
+        call_id: String,
+        request: crate::task_check::TaskEvidenceRequest,
+        workspace_root: std::path::PathBuf,
+        before: Vec<crate::task_check::TaskArtifactStamp>,
+        obligation: Option<crate::task_check::TaskCheckObligation>,
+    ) {
+        {
+            let mut state = self.state.lock().await;
+            if state.task_check_ledger.attempt_for_call(&call_id).is_some() {
+                return;
+            }
+            state.task_check_ledger.begin_with_obligation(
+                call_id,
+                request,
+                workspace_root,
+                before,
+                obligation,
+            );
+        }
+        if let Err(error) = self.persist_autonomous_completion_snapshot().await {
+            let mut state = self.state.lock().await;
+            state.rencrow_completion_paused = true;
+            if let Some((_, contract)) = state.rencrow_completion_state.as_mut() {
+                contract.paused = true;
+            }
+            tracing::error!(%error, "failed to persist pending task verification; autonomous completion paused");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn finish_task_check(
+        &self,
+        call_id: &str,
+        exit_code: i32,
+        completed: bool,
+        after: Vec<crate::task_check::TaskArtifactStamp>,
+    ) -> Option<crate::task_check::TaskCheckReceipt> {
+        self.finish_task_check_observed(call_id, exit_code, completed, after, None)
+            .await
+    }
+
+    pub(crate) async fn finish_task_check_observed(
+        &self,
+        call_id: &str,
+        exit_code: i32,
+        completed: bool,
+        after: Vec<crate::task_check::TaskArtifactStamp>,
+        observation: Option<crate::task_check::TaskCheckObservation>,
+    ) -> Option<crate::task_check::TaskCheckReceipt> {
+        let receipt = self.state.lock().await.task_check_ledger.finish_observed(
+            call_id,
+            exit_code,
+            completed,
+            after,
+            observation,
+        );
+        if let Err(error) = self.persist_autonomous_completion_snapshot().await {
+            let mut state = self.state.lock().await;
+            state.rencrow_completion_paused = true;
+            if let Some((_, contract)) = state.rencrow_completion_state.as_mut() {
+                contract.paused = true;
+            }
+            tracing::error!(%error, "failed to persist task verification result; autonomous completion paused");
+        }
+        receipt
+    }
+
+    pub(crate) async fn begin_common_harness_task_check_guarded(
+        &self,
+        _owner_guard: &tokio::sync::OwnedMutexGuard<()>,
+        call_id: &str,
+        execution: &crate::task_check::TaskCheckExecution,
+        expected_negative: Option<crate::task_check::ExpectedNegativeBindingV1>,
+    ) -> Result<(), String> {
+        if call_id.trim().is_empty() || execution.obligation.is_none() {
+            return Err(
+                "common-harness verifier requires a host-bound task-check obligation".into(),
+            );
+        }
+        {
+            let mut state = self.state.lock().await;
+            if let Some(existing) = state.task_check_ledger.attempt_for_call(call_id) {
+                if !matches!(
+                    &existing.status,
+                    crate::task_check::TaskCheckAttemptStatus::Pending
+                ) {
+                    return Err("common-harness task-check call is already terminal".into());
+                }
+            } else {
+                state.task_check_ledger.begin_with_obligation(
+                    call_id.to_string(),
+                    execution.request.clone(),
+                    execution.workspace_root.clone(),
+                    execution.before.clone(),
+                    execution.obligation.clone(),
+                );
+            }
+            if !state
+                .task_check_ledger
+                .attempt_for_call(call_id)
+                .is_some_and(|attempt| {
+                    matches!(
+                        &attempt.status,
+                        crate::task_check::TaskCheckAttemptStatus::Pending
+                    )
+                })
+            {
+                return Err("common-harness task-check did not enter Pending".into());
+            }
+            if !state
+                .task_check_ledger
+                .pending_execution_matches(call_id, execution)
+            {
+                return Err(
+                    "common-harness pending task-check binding does not match execution".into(),
+                );
+            }
+            if let Some(binding) = expected_negative {
+                state.task_check_ledger.reserve_expected_negative(binding)?;
+            }
+        }
+        self.persist_autonomous_completion_snapshot().await
+    }
+
+    /// Settle the raw TaskCheck from the same completed native result used by
+    /// the common-harness verifier. The completion-owner event may win this
+    /// race; in that case accept only its exact receipt and never rewrite it.
+    pub(crate) async fn finish_common_harness_task_check_guarded(
+        &self,
+        _owner_guard: &tokio::sync::OwnedMutexGuard<()>,
+        call_id: &str,
+        execution: &crate::task_check::TaskCheckExecution,
+        completion: crate::task_check::TaskCheckCompletion<'_>,
+    ) -> Result<Option<crate::task_check::TaskCheckReceipt>, String> {
+        let crate::task_check::TaskCheckCompletion {
+            command,
+            cwd,
+            output,
+            exit_code,
+            completed,
+            output_truncated,
+            after,
+        } = completion;
+        if call_id.trim().is_empty() || execution.obligation.is_none() {
+            return Err("common-harness raw TaskCheck requires its host-bound execution".into());
+        }
+        let canonical_cwd = std::fs::canonicalize(cwd)
+            .map_err(|error| format!("resolve completed TaskCheck cwd: {error}"))?;
+        if canonical_cwd != execution.workspace_root {
+            return Err("completed TaskCheck cwd changed from its pre-execution binding".into());
+        }
+        let mut observation = crate::task_check::TaskCheckObservation::from_execution(
+            call_id,
+            command,
+            &canonical_cwd,
+            output,
+            exit_code,
+            completed,
+            output_truncated,
+        );
+        observation.execution_environment_id = execution.execution_environment_id.clone();
+        let succeeded = completed && exit_code == 0;
+        let expected_receipt = crate::task_check::TaskCheckReceipt {
+            call_id: call_id.to_owned(),
+            task_id: execution.request.task_id.clone(),
+            task_revision: execution.request.task_revision,
+            workspace_root: execution.workspace_root.clone(),
+            artifact_before: execution.before.clone(),
+            artifact_after: after.clone(),
+            exit_code,
+            completed,
+            succeeded,
+            observation: (!succeeded).then(|| Box::new(observation.clone())),
+        };
+        let settled = {
+            let mut state = self.state.lock().await;
+            let Some(status) = state
+                .task_check_ledger
+                .attempt_for_call(call_id)
+                .map(|attempt| attempt.status.clone())
+            else {
+                return Err("common-harness raw TaskCheck attempt is unavailable".into());
+            };
+            match status {
+                crate::task_check::TaskCheckAttemptStatus::Pending => {
+                    if !state
+                        .task_check_ledger
+                        .pending_execution_matches(call_id, execution)
+                    {
+                        return Err(
+                            "common-harness pending TaskCheck no longer matches its source binding"
+                                .into(),
+                        );
+                    }
+                    state.task_check_ledger.observe_terminal_event(call_id);
+                    state.task_check_ledger.finish_observed(
+                        call_id,
+                        exit_code,
+                        completed,
+                        after,
+                        Some(observation),
+                    )
+                }
+                crate::task_check::TaskCheckAttemptStatus::Finished(receipt) => {
+                    if receipt != expected_receipt {
+                        return Err(
+                            "completion-owner TaskCheck receipt conflicts with the common-harness native result"
+                                .into(),
+                        );
+                    }
+                    Some(receipt)
+                }
+                crate::task_check::TaskCheckAttemptStatus::ChangedArtifacts => None,
+            }
+        };
+        self.persist_autonomous_completion_snapshot().await?;
+        Ok(settled)
+    }
+
+    pub(crate) async fn resolve_common_harness_expected_negative_guarded(
+        &self,
+        _owner_guard: &tokio::sync::OwnedMutexGuard<()>,
+        binding: &crate::task_check::ExpectedNegativeBindingV1,
+        observed_failure_identity: String,
+        raw_output_sha256: String,
+    ) -> Result<(crate::task_check::TaskCheckReceipt, String), String> {
+        let (receipt, evidence_ref) = {
+            let mut state = self.state.lock().await;
+            let attempt = state
+                .task_check_ledger
+                .attempt_for_call(&binding.source_call_id)
+                .ok_or_else(|| "expected-negative source call is unavailable".to_string())?;
+            let crate::task_check::TaskCheckAttemptStatus::Finished(receipt) = &attempt.status
+            else {
+                return Err("expected-negative source call has no completed raw receipt".into());
+            };
+            if receipt.exit_code != 1
+                || !receipt.completed
+                || receipt.succeeded
+                || receipt.observation.as_ref().is_none_or(|observation| {
+                    observation.launch_failure.is_some()
+                        || !observation.diagnostic_complete
+                        || observation.diagnostic_truncated
+                        || observation.diagnostic_sha256 != raw_output_sha256
+                })
+            {
+                return Err(
+                    "expected-negative source call is not a complete native failure".into(),
+                );
+            }
+            let receipt = receipt.clone();
+            let fingerprint =
+                super::completion_children::task_check_artifact_fingerprint(&receipt)?;
+            let evidence_ref = format!("task-check:{}:{fingerprint}", receipt.call_id);
+            let resolution = crate::task_check::ExpectedNegativeResolutionV1 {
+                observed_failure_identity,
+                evidence_ref: evidence_ref.clone(),
+                raw_output_sha256,
+            };
+            state
+                .task_check_ledger
+                .resolve_expected_negative(binding, resolution)?;
+            (receipt, evidence_ref)
+        };
+        self.persist_autonomous_completion_snapshot().await?;
+        Ok((receipt, evidence_ref))
+    }
+
+    pub(crate) async fn observe_task_check_terminal_event(&self, call_id: &str) {
+        self.state
+            .lock()
+            .await
+            .task_check_ledger
+            .observe_terminal_event(call_id);
+    }
+
+    pub(crate) async fn task_verification_diagnostics(
+        &self,
+        root_task_id: &str,
+    ) -> serde_json::Value {
+        self.state
+            .lock()
+            .await
+            .task_check_ledger
+            .diagnostics_for_root(root_task_id)
+    }
+
+    pub(crate) async fn resolved_task_check_guard_keys(&self) -> Vec<String> {
+        let state = self.state.lock().await;
+        let mut keys = state.task_check_ledger.resolved_launch_obligation_keys();
+        keys.extend(state.task_check_ledger.resolved_call_guard_keys());
+        keys
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn task_check_receipt(
+        &self,
+        call_id: &str,
+    ) -> Option<crate::task_check::TaskCheckReceipt> {
+        self.state
+            .lock()
+            .await
+            .task_check_ledger
+            .get(call_id)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn task_check_snapshot(&self) -> Vec<crate::task_check::TaskCheckSnapshot> {
+        self.state.lock().await.task_check_ledger.snapshot()
+    }
+
     /// Returns the concrete identity for this thread.
     pub(crate) fn thread_id(&self) -> ThreadId {
         self.thread_id
@@ -686,6 +4243,52 @@ impl Session {
     /// Returns the identity shared by the root thread and all descendant threads.
     pub(crate) fn session_id(&self) -> SessionId {
         self.services.agent_control.session_id()
+    }
+
+    pub(crate) async fn store_rencrow_execution_evidence(
+        &self,
+        evidence: crate::rencrow_execution_guard::GuardExecutionEvidence,
+    ) {
+        let mut state = self.state.lock().await;
+        if state.last_started_turn_id.as_deref() == Some(evidence.turn_id.as_str()) {
+            state.rencrow_execution_evidence = Some(evidence);
+        }
+    }
+
+    pub(crate) async fn rencrow_execution_evidence_for_parent(
+        &self,
+        parent_thread_id: ThreadId,
+    ) -> Option<crate::rencrow_execution_guard::GuardExecutionEvidence> {
+        let state = self.state.lock().await;
+        let evidence = state.rencrow_execution_evidence.as_ref()?;
+        (state.last_started_turn_id.as_deref() == Some(evidence.turn_id.as_str())
+            && state.session_configuration.parent_thread_id == Some(parent_thread_id)
+            && evidence.parent_thread_id == parent_thread_id
+            && evidence.thread_id == self.thread_id
+            && evidence.has_diff
+            && evidence.checked)
+            .then(|| evidence.clone())
+    }
+
+    pub(crate) async fn consume_rencrow_child_execution_evidence(
+        &self,
+        evidence: &crate::rencrow_execution_guard::GuardExecutionEvidence,
+    ) -> bool {
+        if evidence.parent_thread_id != self.thread_id || !evidence.has_diff || !evidence.checked {
+            return false;
+        }
+        self.state
+            .lock()
+            .await
+            .rencrow_consumed_child_receipts
+            .insert((evidence.thread_id, evidence.turn_id.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn rencrow_execution_evidence_for_test(
+        &self,
+    ) -> Option<crate::rencrow_execution_guard::GuardExecutionEvidence> {
+        self.state.lock().await.rencrow_execution_evidence.clone()
     }
 
     pub(crate) async fn originator(&self) -> String {
@@ -804,7 +4407,7 @@ impl Session {
         analytics_events_client: Option<AnalyticsEventsClient>,
         image_store: Arc<dyn AttachmentStore>,
         thread_store: Arc<dyn ThreadStore>,
-        parent_rollout_thread_trace: ThreadTraceContext,
+        trace_init: SessionTraceInit,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
         external_time_provider: Option<Arc<dyn TimeProvider>>,
         multi_agent_version: Option<MultiAgentVersion>,
@@ -1242,16 +4845,30 @@ impl Session {
                     session_configuration.sandbox_policy(environment_selections)
                 ),
             };
-            let rollout_thread_trace = if matches!(
-                session_configuration.session_source,
-                SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
-            ) {
-                // Spawned child threads are part of their root rollout tree. If the
-                // parent had no trace bundle, do not create an orphan child bundle
-                // that looks like an independent rollout.
-                parent_rollout_thread_trace.start_child_thread_trace_or_disabled(trace_metadata)
-            } else {
-                ThreadTraceContext::start_root_or_disabled(trace_metadata)
+            let rollout_thread_trace = match trace_init {
+                SessionTraceInit::Automatic { parent } => {
+                    if matches!(
+                        session_configuration.session_source,
+                        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+                    ) {
+                        // Spawned children remain in their parent's trace tree;
+                        // a disabled parent cannot create an orphan child bundle.
+                        parent.start_child_thread_trace_or_disabled(trace_metadata)
+                    } else {
+                        ThreadTraceContext::start_root_or_disabled(trace_metadata)
+                    }
+                }
+                #[cfg(test)]
+                SessionTraceInit::RootInDirectory(root) => {
+                    if matches!(
+                        session_configuration.session_source,
+                        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+                    ) {
+                        anyhow::bail!("explicit root trace fixture cannot initialize a spawned child");
+                    }
+                    ThreadTraceContext::start_root_in_root_for_test(&root, trace_metadata)
+                        .map_err(|error| anyhow::anyhow!("initialize explicit root trace fixture: {error}"))?
+                }
             };
 
             let mut post_session_configured_events = Vec::<Event>::new();
@@ -1523,6 +5140,8 @@ impl Session {
                     _ => None,
                 }
             });
+            state.rencrow_last_history_turn_completed =
+                history_ends_with_completed_turn(initial_history.get_rollout_items());
             state.base_instructions_provenance = base_instructions_provenance.clone();
             state.active_disabled_plugin_ids = session_configuration.disabled_plugin_ids.clone();
             let managed_network_requirements_configured = config
@@ -1744,7 +5363,8 @@ impl Session {
                 thread_store: Arc::clone(&thread_store),
                 attestation_provider: attestation_provider.clone(),
                 time_provider,
-                model_client: ModelClient::new(
+                model_client: {
+                    let model_client = ModelClient::new(
                     Some(Arc::clone(&auth_manager)),
                     if config.features.enabled(Feature::UseAgentIdentity) {
                         AgentIdentityAuthPolicy::ChatGptAuth
@@ -1780,7 +5400,12 @@ impl Session {
                     .or(fork_cache_key),
                     tx_event.clone(),
                     codex_responses_headers,
-                ),
+                );
+                    if config.features.enabled(Feature::RencrowChildMonitor) {
+                        model_client.enable_child_monitoring();
+                    }
+                    model_client
+                },
                 executed_tool_calls: executed_tool_calls.clone(),
                 code_mode_service: crate::tools::code_mode::CodeModeService::new(
                     thread_id,
@@ -1797,6 +5422,7 @@ impl Session {
                 installation_id,
                 tx_event: tx_event.clone(),
                 agent_status,
+                child_monitor: Mutex::new(ChildMonitor::default()),
                 state: Mutex::new(state),
                 thread_settings_persistence: Semaphore::new(/*permits*/ 1),
                 managed_network_proxy_refresh_lock: Semaphore::new(/*permits*/ 1),

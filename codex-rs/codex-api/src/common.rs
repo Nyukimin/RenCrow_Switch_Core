@@ -259,6 +259,9 @@ impl Serialize for ResponsesApiTools {
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct ResponsesApiRequest {
     pub model: String,
+    /// Maximum total output tokens for one response, including reasoning tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub instructions: String,
     pub input: Vec<ResponseItem>,
@@ -288,6 +291,7 @@ impl<'a> From<&'a ResponsesApiRequest> for ResponseCreateWsRequest<'a> {
     fn from(request: &'a ResponsesApiRequest) -> Self {
         Self {
             model: &request.model,
+            max_output_tokens: request.max_output_tokens,
             instructions: &request.instructions,
             previous_response_id: None,
             input: &request.input,
@@ -312,6 +316,9 @@ impl<'a> From<&'a ResponsesApiRequest> for ResponseCreateWsRequest<'a> {
 #[derive(Debug, Serialize)]
 pub struct ResponseCreateWsRequest<'a> {
     pub model: &'a str,
+    /// Maximum total output tokens for one response, including reasoning tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     #[serde(skip_serializing_if = "str::is_empty")]
     pub instructions: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -395,6 +402,8 @@ pub struct ResponseStream {
     pub rx_event: mpsc::Receiver<Result<ResponseEvent, ApiError>>,
     /// Server-assigned `x-request-id` response header, when present.
     pub upstream_request_id: Option<String>,
+    /// RenCrow Gateway's per-response verified model; absent for other transports/providers.
+    pub rencrow_verified_model: Option<String>,
 }
 
 impl Stream for ResponseStream {

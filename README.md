@@ -7,13 +7,29 @@ Purpose: improve compaction so obsolete instructions do not survive as active co
 
 - [Fork改変ルール・上流更新・検証・復旧](FORK_RULES.md)
 - [Compaction specification: upper spec, implementation spec (scope freeze), status and records](COMPACTION_SPEC.md)
+- [共通ハーネス実装仕様 v1.0 — Switch S1先行実装・既存コード対応・受入行列](COMMON_HARNESS_IMPLEMENTATION_SPEC.md)
 - [Separate compaction candidate CLI](COMPACTION_CLI.md)
 - `rencrow-compaction-diagnose --rollout <session.jsonl> [--logs-db <CODEX_HOME/logs_2.sqlite>]` はRenCrow Compaction V2のcheckpoint・Normal/Emergency回数・同threadのV2警告を読み取り専用で集計する。通常Codexの圧縮は数えない。会話本文と警告原文は出力しない。`--logs-db`未指定時はrolloutの`CODEX_HOME`から推定し、DBがなければ`log_status=unavailable`とする。
+- Emergency時の失敗理由と完了済みresponse payloadを確認する場合、session開始時に
+  `CODEX_ROLLOUT_TRACE_ROOT`を設定した上でtrace bundleを渡す。traceはopt-inのsession-wide・
+  best-effort記録で、prompt、response、tool dataを含み得る。CLIはEmergency直前の同thread
+  `token_usage_record`のresponse IDをtraceの`InferenceCompleted`とthread・IDで照合し、bundle内
+  payloadのpath、size、SHA-256だけを報告する。この照合はfailure causalityを証明しない。traceに
+  保存されるのは正規化済みresponse payloadで、wire上のSSE bytesは保持しない。
+
+```sh
+rencrow-compaction-diagnose --rollout <session.jsonl> \
+  --trace-bundle <trace-bundle> --warning-output <new-private-file>
+```
+
+`--warning-output`は新規fileに限り、Unixではmode `0600`でV2 same-thread warning本文を保存する。
+fileは8-byte big-endian lengthとそのbyte数のwarning本文を時系列順に繰り返す。JSON/stdoutには
+本文を出さない。trace bundle自体がresponse payloadの原本であり、CLIはresponseを複製しない。
 - [Local build and Codex-switch integration](FORK_BUILD.md)
 - [Contributor instructions](AGENTS.md)
 - [License](LICENSE) / [Attribution notices](NOTICE)
 
-A Linux `fork-deploy` build is installed locally as `rencrow-switch-core` for Codex-switch. Binary hash equality and Compaction V2 activation were verified in tmux `ren1` on 2026-10-05. No public fork binary release is available, and Windows/macOS runtime acceptance is not claimed. The original README below describes **official OpenAI Codex**, including its installers, services and support links; those commands do not install this fork.
+A Linux `fork-deploy` build is installed locally as `rencrow-switch-core` for Codex-switch. Binary hash equality and Compaction V2 activation were verified in tmux `ren1` on 2026-10-05. A native macOS ARM64 deployment on host 207 was verified on 2026-10-25: real tool execution, two Normal V2 compactions, instruction replacement, and same-thread resume. See the bounded [host 207 acceptance record](FORK_BUILD.md#macos-host-207). No public fork binary release or Windows runtime acceptance is claimed. The original README below describes **official OpenAI Codex**, including its installers, services and support links; those commands do not install this fork.
 
 ---
 

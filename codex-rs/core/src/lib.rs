@@ -1,3 +1,5 @@
+// Modified by RenCrow Switch Core, 2026-11-21: expose explicit authorized resume receipts.
+// Modified by RenCrow Switch Core, 2026-11-26: register bounded common-harness observations.
 //! Root of the `codex-core` library.
 
 // Prevent accidental direct writes to stdout/stderr in library code. All
@@ -29,11 +31,16 @@ pub use codex_protocol::turn_input::TurnInputSubmission;
 pub use codex_protocol::turn_input::TurnStartOptions;
 pub use responses_metadata::CodexResponsesMetadata;
 pub use turn_metadata::detached_memory_responses_metadata;
+mod autonomous_progress;
 mod codex_thread;
+mod common_harness_artifacts;
+mod common_harness_io;
+mod common_harness_native_patch;
 mod compact_model_fallback;
 mod compact_remote_history;
 mod compact_remote_v2;
 mod compact_token_budget;
+mod task_check;
 mod thread_startup_metadata;
 pub use codex_network_proxy::EnvironmentNetworkPolicy;
 pub use codex_network_proxy::NetworkDomainPermission;
@@ -50,6 +57,15 @@ pub use codex_thread::GuardianAuthorizationVersion;
 pub use codex_thread::GuardianRootMessage;
 pub use codex_thread::GuardianRootSnapshot;
 pub use codex_thread::ThreadConfigSnapshot;
+pub use session::completion_persistence::MaintenanceRepairEvidenceDigest;
+pub use session::completion_persistence::MaintenanceRepairHistoryTip;
+pub use session::completion_persistence::MaintenanceRepairReason;
+pub use session::completion_persistence::MaintenanceRepairReceipt;
+pub use session::completion_persistence::MaintenanceRepairSnapshotInfo;
+pub use session::completion_persistence::build_explicit_authorized_resume_snapshot;
+pub use session::completion_persistence::build_maintenance_repair_snapshot;
+pub use session::completion_persistence::inspect_maintenance_repair_snapshot;
+pub use session::completion_persistence::maintenance_snapshot_digest;
 pub use session::turn_context::TurnContext;
 pub use thread_startup_metadata::ThreadStartupMetadata;
 mod agent;
@@ -147,6 +163,7 @@ pub use client::X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER;
 pub use codex_protocol::config_types::ModelProviderAuthInfo;
 mod event_mapping;
 pub use codex_prompts as review_prompts;
+mod models_manager_binding;
 mod thread_manager;
 pub(crate) mod web_search;
 pub(crate) mod windows_sandbox_read_grants;
@@ -249,3 +266,8 @@ pub mod otel_init;
 
 // Captured environment bindings can be passed back to ThreadManager by internal reviewers.
 pub use environment_selection::TurnEnvironmentSnapshot;
+
+// Modified by RenCrow: native executor contract enforcement.
+mod rencrow_check_identity;
+mod rencrow_execution_guard;
+mod rencrow_shell_edit_guard;

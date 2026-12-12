@@ -1,3 +1,4 @@
+// Modified by RenCrow Switch Core, 2026-11-21: initialize accepted revision history fixtures.
 // Modified by RenCrow Switch Core, 2026-09-22: handle durable compaction markers.
 use super::*;
 use crate::CodexThread;
@@ -28,7 +29,11 @@ use crate::session::SessionSettingsUpdate;
 use crate::session::step_context::StepContext;
 use crate::thread_manager::ForkSnapshot;
 use crate::thread_manager::StartThreadOptions;
+use crate::tools::context::ToolCallSource;
+use crate::tools::context::ToolInvocation;
+use crate::tools::context::ToolPayload;
 use crate::tools::handlers::multi_agents_common::thread_spawn_source;
+use crate::tools::registry::ToolExecutor;
 use assert_matches::assert_matches;
 use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::Instructions;
@@ -39,6 +44,7 @@ use codex_extension_api::empty_extension_registry;
 use codex_features::Feature;
 use codex_history::CompactedItem;
 use codex_history::InitialHistory;
+use codex_history::ResponseItemEnvelope;
 use codex_history::ResumedHistory;
 use codex_history::RolloutItem;
 use codex_login::AuthManager;
@@ -92,6 +98,7 @@ use codex_thread_store::LocalThreadStoreConfig;
 use codex_thread_store::PersistContext;
 use codex_thread_store::ThreadStore;
 use codex_utils_path_uri::PathUri;
+use core_test_support::responses::start_mock_server;
 use core_test_support::responses::strip_response_item_ids;
 use pretty_assertions::assert_eq;
 use std::sync::RwLock;
@@ -101,6 +108,10 @@ use tokio::time::sleep;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use toml::Value as TomlValue;
+use wiremock::Mock;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::method;
+use wiremock::matchers::path;
 
 async fn test_config_with_cli_overrides(
     mut cli_overrides: Vec<(String, TomlValue)>,
@@ -118,6 +129,10 @@ async fn test_config_with_cli_overrides(
         .expect("load default test config");
     (home, config)
 }
+
+#[cfg(test)]
+#[path = "completion_review_legacy_tests.rs"]
+mod completion_review_legacy_tests;
 
 async fn test_config() -> (TempDir, Config) {
     test_config_with_cli_overrides(Vec::new()).await
@@ -198,12 +213,243 @@ fn spawn_agent_call(call_id: &str) -> ResponseItem {
     }
 }
 
+#[tokio::test]
+async fn child_monitor_health_notice_is_recorded_once_without_starting_parent_turn() {
+    use crate::agent::child_monitor::ChildMonitorPhase;
+    use crate::agent::child_monitor::health::ChildHealthNotice;
+    use crate::agent::child_monitor::health::ChildHealthNoticeKind;
+    let mut harness = AgentControlHarness::new().await;
+    harness
+        .config
+        .features
+        .enable(codex_features::Feature::RencrowChildMonitor)
+        .expect("monitor opt-in");
+    let (parent_id, parent) = harness.start_thread().await;
+    let child_id = ThreadId::new();
+    let status_before = parent.session.agent_status_generation().await;
+    let notice = ChildHealthNotice {
+        kind: ChildHealthNoticeKind::ProgressSuspected,
+        turn_id: Some("child-turn".to_string()),
+        phase: ChildMonitorPhase::Generating,
+        reason_code: "other_quiet".to_string(),
+        observed_at_ms: 300_000,
+        age_ms: Some(300_000),
+        progress_sequence: 3,
+    };
+    let mut delivery = super::health::HealthDeliveryState::default();
+    for _ in 0..2 {
+        super::health::deliver(
+            &harness.control,
+            parent_id,
+            child_id,
+            notice.clone(),
+            &mut delivery,
+        )
+        .await;
+    }
+    let history = parent.session.clone_history().await;
+    let occurrences = serde_json::to_string(&history.raw_items().collect::<Vec<_>>())
+        .expect("history JSON")
+        .matches("<child_health_notification>")
+        .count();
+    assert_eq!(occurrences, 1);
+    assert_eq!(
+        parent.session.agent_status_generation().await,
+        status_before
+    );
+    assert!(parent.session.active_turn.lock().await.is_none());
+}
+
 struct AgentControlHarness {
     _home: TempDir,
     config: Config,
     state_db: Option<StateDbHandle>,
     manager: ThreadManager,
     control: LocalAgentControl,
+}
+
+#[derive(Clone, Copy)]
+struct PendingCompletionReceiptTask;
+
+impl crate::tasks::SessionTask for PendingCompletionReceiptTask {
+    fn kind(&self) -> crate::state::TaskKind {
+        crate::state::TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "agent.control_tests.pending_completion_receipt_task"
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        _session: Arc<crate::session::session::Session>,
+        _ctx: Arc<crate::session::turn_context::TurnContext>,
+        _input: Vec<crate::session::TurnInput>,
+        cancellation_token: CancellationToken,
+    ) -> crate::tasks::SessionTaskResult {
+        cancellation_token.cancelled().await;
+        Ok(None)
+    }
+}
+
+async fn record_accepted_review_target(
+    session: &Arc<crate::session::session::Session>,
+) -> (TempDir, String) {
+    let workspace = tempfile::tempdir().expect("accepted review workspace");
+    let artifact_path = std::path::PathBuf::from("artifact.txt");
+    std::fs::write(workspace.path().join(&artifact_path), "accepted artifact\n")
+        .expect("write accepted review artifact");
+    let artifact_paths = vec![artifact_path];
+    let before = crate::task_check::hash_workspace_artifacts(workspace.path(), &artifact_paths)
+        .expect("hash the accepted artifact before verification");
+    let call_id = "accepted-review-artifact-check";
+    session
+        .begin_task_check(
+            call_id.to_string(),
+            crate::task_check::TaskEvidenceRequest {
+                task_id: "task-a".into(),
+                task_revision: 1,
+                artifact_paths,
+                check_kind: crate::task_check::TaskCheckKind::Verification,
+            },
+            workspace.path().to_path_buf(),
+            before.clone(),
+        )
+        .await;
+    let receipt = session
+        .finish_task_check(call_id, 0, true, before.clone())
+        .await
+        .expect("successful accepted artifact verification receipt");
+    let artifact_stamps = receipt
+        .artifact_after
+        .iter()
+        .map(|stamp| {
+            serde_json::json!({
+                "path": stamp.path.to_string_lossy(),
+                "sha256": stamp.sha256,
+            })
+        })
+        .collect::<Vec<_>>();
+    let fingerprint = codex_history::compaction_candidate::digest(&serde_json::json!({
+        "task_id": receipt.task_id,
+        "task_revision": receipt.task_revision,
+        "workspace_root": receipt.workspace_root.to_string_lossy(),
+        "artifacts": artifact_stamps,
+    }))
+    .expect("accepted artifact fingerprint");
+    let target_artifact_ref = format!("task-check:{call_id}:{fingerprint}");
+
+    let boundary = codex_history::task_context::BoundaryCandidate {
+        version: 1,
+        mode: codex_history::task_context::BoundaryMode::Task,
+        thread_id: session.thread_id().to_string(),
+        root_task_id: "root".into(),
+        closed_task_id: "task-a".into(),
+        revision: 2,
+        closed_task_revision: 1,
+        goal: "review the accepted artifact".into(),
+        tasks: vec![codex_history::task_context::TaskState {
+            id: "task-a".into(),
+            purpose: "prepare the accepted review artifact".into(),
+            status: codex_history::task_context::TaskStatus::Completed,
+            depends_on: Vec::new(),
+        }],
+        current_task_id: None,
+        artifact_ref: target_artifact_ref.clone(),
+        verification_ref: target_artifact_ref.clone(),
+        decisions: Vec::new(),
+        constraints: Vec::new(),
+        completion_state: None,
+    };
+    let candidate_hash = codex_history::archive_reference::content_sha256(
+        &serde_json::to_string(&boundary).expect("serialize accepted task boundary"),
+    );
+    let accepted_task_state = codex_history::task_context::StoredTaskState {
+        boundary,
+        completed: std::collections::BTreeMap::from([(
+            "task-a".into(),
+            codex_history::task_context::AcceptedTaskReceipt {
+                revision: 1,
+                result: "accepted review artifact is ready".into(),
+                artifact_ref: target_artifact_ref.clone(),
+                verification_ref: target_artifact_ref.clone(),
+            },
+        )]),
+        accepted_history: vec![],
+        parent_review_ref: "review:task-a".into(),
+        previous_revision: None,
+        previous_state_hash: None,
+        candidate_hash,
+        boundary_nonce: "accepted-review-boundary".into(),
+    };
+    accepted_task_state
+        .validate(&session.thread_id().to_string())
+        .expect("accepted task boundary must be valid");
+
+    let turn = session.new_default_turn().await;
+    let turn_id = turn.sub_id.clone();
+    session
+        .spawn_task(turn, Vec::new(), PendingCompletionReceiptTask)
+        .await;
+    let history = session.clone_history().await;
+    let history_hash =
+        codex_history::compaction_candidate::history_digest(history.annotated_items())
+            .expect("hash accepted task source history");
+    let removed_refs = history
+        .annotated_items()
+        .iter()
+        .enumerate()
+        .map(
+            |(index, item)| codex_history::task_checkpoint_metadata::TaskBoundarySourceRef {
+                id: format!("item:{index}"),
+                hash: codex_history::compaction_candidate::digest(&(&item.item, &item.metadata))
+                    .expect("hash accepted task source item"),
+            },
+        )
+        .collect();
+    let summary_text = "Accepted artifact and verification receipt.";
+    let summary = ResponseItemEnvelope::new(ResponseItem::Message {
+        id: None,
+        role: "user".into(),
+        content: vec![ContentItem::InputText {
+            text: summary_text.into(),
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: Some(InternalChatMessageMetadataPassthrough {
+            content_item_kinds: Some(vec![ContentItemKind("compaction.summary".into())]),
+            ..Default::default()
+        }),
+    });
+    session
+        .commit_task_boundary_checkpoint(
+            history_hash.clone(),
+            turn_id,
+            vec![summary],
+            summary_text.to_string(),
+            accepted_task_state,
+            codex_history::task_checkpoint_metadata::TaskBoundarySourceFence {
+                history_hash,
+                removed_refs,
+            },
+        )
+        .await
+        .expect("commit accepted task boundary for completion review");
+    let stored_task_state = session
+        .latest_rencrow_task_state()
+        .await
+        .expect("read accepted task boundary")
+        .expect("accepted task boundary should be present");
+    assert_eq!(
+        stored_task_state.completed["task-a"].artifact_ref,
+        target_artifact_ref
+    );
+    assert!(
+        session
+            .task_check_receipt(call_id)
+            .await
+            .is_some_and(|receipt| receipt.succeeded && receipt.exit_code == 0)
+    );
+    (workspace, target_artifact_ref)
 }
 
 impl AgentControlHarness {
@@ -328,6 +574,26 @@ fn has_subagent_notification<'a>(
             ContentItem::InputImage { .. } | ContentItem::InputAudio { .. } => false,
         })
     })
+}
+
+fn count_subagent_notifications<'a>(
+    history_items: impl IntoIterator<Item = &'a ResponseItem>,
+) -> usize {
+    history_items
+        .into_iter()
+        .filter(|item| {
+            let ResponseItem::Message { role, content, .. } = item else {
+                return false;
+            };
+            role == "user"
+                && content.iter().any(|content_item| match content_item {
+                    ContentItem::InputText { text } | ContentItem::OutputText { text } => {
+                        SubagentNotification::matches_text(text)
+                    }
+                    ContentItem::InputImage { .. } | ContentItem::InputAudio { .. } => false,
+                })
+        })
+        .count()
 }
 
 /// Returns true when any message item contains `needle` in a text span.
@@ -734,6 +1000,202 @@ async fn send_input_submits_user_message() {
 }
 
 #[tokio::test]
+async fn admitted_follow_up_is_running_and_late_previous_completion_cannot_regress_status() {
+    let harness = AgentControlHarness::new().await;
+    let (_, thread) = harness.start_thread().await;
+    let old_turn = thread.session.new_default_turn().await;
+    thread.session.record_started_turn(&old_turn.sub_id).await;
+    let old_completion = || {
+        EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: old_turn.sub_id.clone(),
+            started_at: None,
+            last_agent_message: Some("old result".into()),
+            error: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+        })
+    };
+    thread
+        .session
+        .send_event(old_turn.as_ref(), old_completion())
+        .await;
+    assert_eq!(
+        thread.agent_status().await,
+        AgentStatus::Completed(Some("old result".into()))
+    );
+
+    thread.session.record_started_turn("follow-up-turn").await;
+    assert_eq!(thread.agent_status().await, AgentStatus::Running);
+    thread
+        .session
+        .send_event(old_turn.as_ref(), old_completion())
+        .await;
+    assert_eq!(thread.agent_status().await, AgentStatus::Running);
+}
+
+#[tokio::test]
+async fn v1_completion_watcher_rearms_for_a_follow_up_turn() {
+    let harness = AgentControlHarness::new().await;
+    let (parent_thread_id, parent_thread) = harness.start_thread().await;
+    let (child_thread_id, child_thread) = harness.start_thread().await;
+    harness.control.maybe_start_completion_watcher(
+        child_thread_id,
+        Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id,
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: Some("explorer".into()),
+        })),
+        child_thread_id.to_string(),
+        None,
+    );
+
+    for expected_count in [1, 2] {
+        let turn = child_thread.session.new_default_turn().await;
+        child_thread.session.record_started_turn(&turn.sub_id).await;
+        child_thread
+            .session
+            .send_event(
+                turn.as_ref(),
+                EventMsg::TurnComplete(TurnCompleteEvent {
+                    turn_id: turn.sub_id.clone(),
+                    started_at: None,
+                    last_agent_message: Some(format!("result {expected_count}")),
+                    error: None,
+                    completed_at: None,
+                    duration_ms: None,
+                    time_to_first_token_ms: None,
+                }),
+            )
+            .await;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let history = parent_thread.session.clone_history().await;
+                if count_subagent_notifications(history.raw_items()) >= expected_count {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watcher delivers each terminal generation");
+    }
+}
+
+#[tokio::test]
+async fn v2_terminal_result_uses_automatic_cas_to_wake_an_idle_parent() {
+    let harness = AgentControlHarness::new().await;
+    let mut config = harness.config.clone();
+    config.rencrow_autonomous_completion = true;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    let parent = harness
+        .manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start autonomous V2 parent");
+    let parent_turn = "parent-before-child".to_string();
+    parent
+        .thread
+        .session
+        .record_started_turn(&parent_turn)
+        .await;
+    parent
+        .thread
+        .session
+        .set_rencrow_completion_state(
+            "root".into(),
+            serde_json::json!({
+                "contract_revision": 1,
+                "conditions": [{
+                    "id": "AC-1",
+                    "revision": 1,
+                    "result": "The parent completes the requested feature",
+                    "scope": "repository",
+                    "verification": "Run the accepted checks",
+                    "acceptance_criteria": "The requested behavior passes",
+                    "status": "open"
+                }],
+                "units": [{
+                    "id": "unit-1",
+                    "purpose": "Integrate the completed child result",
+                    "status": "ready",
+                    "condition_refs": ["AC-1"]
+                }],
+                "next_action": "Integrate the child result"
+            }),
+        )
+        .await
+        .expect("register open completion state");
+
+    let child_path = AgentPath::root().join("worker").expect("child path");
+    let child_thread_id = harness
+        .control
+        .spawn_agent(
+            config,
+            text_input("child work"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: parent.thread_id,
+                depth: 1,
+                agent_path: Some(child_path.clone()),
+                agent_nickname: None,
+                agent_role: Some("explorer".into()),
+            })),
+        )
+        .await
+        .expect("spawn V2 child");
+    let child = harness
+        .manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("child is registered");
+    let child_turn_id = child
+        .session
+        .autonomous_completion_previous_turn_id()
+        .await
+        .expect("spawned child turn id");
+
+    harness
+        .control
+        .notify_parent_of_terminal_turn(
+            crate::agent::api::AgentTurnOutcome {
+                thread_id: child_thread_id,
+                turn_id: child_turn_id,
+                source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                    parent_thread_id: parent.thread_id,
+                    depth: 1,
+                    agent_path: Some(child_path),
+                    agent_nickname: None,
+                    agent_role: Some("explorer".into()),
+                }),
+                parent_turn_id: Some(parent_turn.clone()),
+                initiating_agent_path: None,
+                status: AgentStatus::Completed(Some("child result".into())),
+            },
+            &codex_rollout_trace::ThreadTraceContext::disabled(),
+        )
+        .await;
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if parent
+                .thread
+                .session
+                .autonomous_completion_previous_turn_id()
+                .await
+                .is_some_and(|turn_id| turn_id != parent_turn.as_str())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("accepted V2 result wakes the parent through Automatic CAS");
+}
+
+#[tokio::test]
 async fn send_inter_agent_communication_without_turn_queues_message_without_triggering_turn() {
     let harness = AgentControlHarness::new().await;
     let (thread_id, thread) = harness.start_thread().await;
@@ -913,6 +1375,7 @@ rencrow_read_only = true
         config.agent_roles.insert(
             "explorer".to_string(),
             AgentRoleConfig {
+                enabled: None,
                 description: Some("read-only test role".to_string()),
                 config_file: Some(role_path),
                 nickname_candidates: None,
@@ -4420,6 +4883,7 @@ async fn spawn_thread_subagent_uses_role_specific_nickname_candidates() {
     harness.config.agent_roles.insert(
         "researcher".to_string(),
         AgentRoleConfig {
+            enabled: None,
             description: Some("Research role".to_string()),
             config_file: None,
             nickname_candidates: Some(vec!["Atlas".to_string()]),
@@ -4487,6 +4951,7 @@ rencrow_read_only = true
     config.agent_roles.insert(
         "explorer".to_string(),
         AgentRoleConfig {
+            enabled: None,
             description: Some("Explorer role".to_string()),
             config_file: Some(role_path),
             nickname_candidates: None,
@@ -4529,6 +4994,10 @@ rencrow_read_only = true
     crate::agent::child_config::apply_read_only_role_permissions(&mut child_config)
         .expect("narrow initial child profile");
 
+    // Modified by RenCrow: cold resume must not inherit the parent's model/effort.
+    child_config.model = Some("gpt-5.1-codex-mini".to_string());
+    child_config.model_reasoning_effort =
+        Some(codex_protocol::openai_models::ReasoningEffort::Medium);
     let child_thread_id = harness
         .control
         .spawn_agent(
@@ -4590,6 +5059,7 @@ rencrow_read_only = true
         original_config.permissions.permission_profile(),
         &expected_read_only_profile
     );
+    assert_eq!(original_snapshot.model, "gpt-5.1-codex-mini");
     let original_nickname = original_snapshot
         .session_source
         .get_nickname()
@@ -4603,6 +5073,9 @@ rencrow_read_only = true
                     include_history: false,
                 })
                 .await
+                && stored_thread.model.as_deref() == Some("gpt-5.1-codex-mini")
+                && stored_thread.reasoning_effort
+                    == Some(codex_protocol::openai_models::ReasoningEffort::Medium)
                 && stored_thread.agent_nickname.is_some()
                 && stored_thread.agent_role.as_deref() == Some("explorer")
                 && stored_thread.agent_path.as_deref() == Some(agent_path.as_str())
@@ -4654,6 +5127,11 @@ rencrow_read_only = true
         resumed_config.permissions.permission_profile(),
         &expected_read_only_profile
     );
+    assert_eq!(resumed_snapshot.model, "gpt-5.1-codex-mini");
+    assert_eq!(
+        resumed_snapshot.reasoning_effort,
+        Some(codex_protocol::openai_models::ReasoningEffort::Medium)
+    );
     let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
         parent_thread_id: resumed_parent_thread_id,
         depth: resumed_depth,
@@ -4676,6 +5154,1199 @@ rencrow_read_only = true
         .shutdown_live_agent(resumed_thread_id)
         .await
         .expect("resumed child shutdown should submit");
+}
+
+async fn install_completion_review_deadline_fixture(
+    parent_session: &Arc<crate::session::session::Session>,
+    reviewer_thread_id: ThreadId,
+    reviewer_turn_id: &str,
+    reviewer_role: &str,
+    target_artifact_ref: &str,
+    deadline_unix_ms: i64,
+) {
+    let completion_state: codex_history::task_context::CompletionState =
+        serde_json::from_value(serde_json::json!({
+            "contract_revision": 1,
+            "conditions": [{
+                "id": "AC-1",
+                "revision": 1,
+                "result": "The accepted artifact is reviewed",
+                "scope": "repository",
+                "verification": "Inspect the accepted artifact",
+                "acceptance_criteria": "The review result is host-collected",
+                "status": "open",
+                "evidence": [],
+                "unmet_reason": null
+            }],
+            "units": [{
+                "id": "review-unit-1",
+                "purpose": "Review task-a",
+                "status": "running",
+                "kind": "review",
+                "condition_refs": ["AC-1"],
+                "depends_on": [],
+                "evidence": [],
+                "task_refs": [],
+                "review_target": {"task_id": "task-a", "task_revision": 1},
+                "review_evidence": {
+                    "reviewer_thread_id": reviewer_thread_id.to_string(),
+                    "reviewer_turn_id": reviewer_turn_id,
+                    "reviewer_role": reviewer_role,
+                    "spawn_call_id": "review-spawn-call-1",
+                    "deadline_unix_ms": deadline_unix_ms,
+                    "deadline_escalation": null,
+                    "deadline_safety_fingerprint": null,
+                    "wait_result_ref": null,
+                    "terminal_status": null,
+                    "wait_call_id": null,
+                    "target_task_id": "task-a",
+                    "target_task_revision": 1,
+                    "target_artifact_ref": target_artifact_ref
+                },
+                "review_launch": null,
+                "review_decision_reason": null
+            }],
+            "current_unit": "review-unit-1",
+            "failed_approaches": [],
+            "blocker": null,
+            "next_action": "Wait for the reviewer",
+            "paused": false,
+            "consumed_host_events": [],
+            "units_completed_since_review": 0,
+            "plan_review_at": null,
+            "plan_reviews": [],
+            "product_progress_at": null,
+            "runtime_recovery_at": null,
+            "activity_at": null
+        }))
+        .expect("completion fixture should deserialize");
+    crate::session::tests::install_host_completion_fixture(
+        parent_session.as_ref(),
+        "root",
+        completion_state,
+    )
+    .await
+    .expect("host test fixture should bind the exact review generation");
+}
+
+async fn install_typed_completion_review_deadline_fixture(
+    parent_session: &Arc<crate::session::session::Session>,
+    reviewer_thread_id: ThreadId,
+    reviewer_turn_id: &str,
+    reviewer_role: &str,
+    reviewer_model: &str,
+    target_artifact_ref: &str,
+    deadline_unix_ms: i64,
+) {
+    // Mirror the canonical Bound attempt written after the owner observes the child's actual
+    // generation. The caller supplies that generation and the test-shortened host deadline.
+    let mut completion_state: codex_history::task_context::CompletionState =
+        serde_json::from_value(serde_json::json!({
+            "contract_revision": 1,
+            "conditions": [{
+                "id": "AC-1",
+                "revision": 1,
+                "result": "The accepted artifact is reviewed",
+                "scope": "repository",
+                "verification": "Inspect the accepted artifact",
+                "acceptance_criteria": "The review result is host-collected",
+                "status": "open",
+                "evidence": [],
+                "unmet_reason": null
+            }],
+            "units": [{
+                "id": "review-unit-1",
+                "purpose": "Review task-a",
+                "status": "ready",
+                "kind": "review",
+                "condition_refs": ["AC-1"],
+                "depends_on": [],
+                "evidence": [],
+                "task_refs": [],
+                "review_target": {"task_id": "task-a", "task_revision": 1},
+                "review_evidence": null,
+                "review_launch": null,
+                "review_decision_reason": null,
+                "review_state": null
+            }],
+            "current_unit": "review-unit-1",
+            "failed_approaches": [],
+            "blocker": null,
+            "next_action": "Wait for the reviewer",
+            "paused": false,
+            "consumed_host_events": [],
+            "units_completed_since_review": 0,
+            "plan_review_at": null,
+            "plan_reviews": [],
+            "product_progress_at": null,
+            "runtime_recovery_at": null,
+            "activity_at": null
+        }))
+        .expect("typed completion fixture should deserialize");
+    let condition_refs = completion_state.units[0].condition_refs.clone();
+    let conditions_sha256 = codex_history::task_context::completion_condition_definitions_sha256(
+        &completion_state,
+        &condition_refs,
+    )
+    .expect("fixture review condition should have a canonical digest");
+    let attempt: codex_history::task_context::CompletionReviewAttempt =
+        serde_json::from_value(serde_json::json!({
+            "attempt_id": "review-spawn-call-1",
+            "contract_revision": completion_state.contract_revision,
+            "condition_refs": condition_refs,
+            "conditions_sha256": conditions_sha256,
+            "status": "bound",
+            "launch_unknown_reason": null,
+            "consumed_retry_authorization": null,
+            "imported_from": null,
+            "reviewer_thread_id": reviewer_thread_id.to_string(),
+            "reviewer_turn_id": reviewer_turn_id,
+            "reviewer_role": reviewer_role,
+            "reviewer_model": reviewer_model,
+            "target_task_id": "task-a",
+            "target_task_revision": 1,
+            "target_artifact_ref": target_artifact_ref,
+            "deadline_unix_ms": deadline_unix_ms,
+            "deadline_escalation": null,
+            "deadline_safety_fingerprint": null,
+            "terminal_source": null,
+            "wait_result_ref": null,
+            "wait_call_id": null,
+            "adoption_reason": null
+        }))
+        .expect("typed active attempt should deserialize");
+    let unit = &mut completion_state.units[0];
+    unit.review_state = Some(codex_history::task_context::CompletionReviewState {
+        version: 1,
+        obligation_unit_id: unit.id.clone(),
+        active_attempt: Some(attempt),
+        historical_failure: None,
+        retry_reservation_prior_historical_failure: None,
+        previous_attempt_ref: None,
+        retry_authorization: None,
+        withdrawal: None,
+        revalidation: None,
+    });
+    *unit = codex_history::task_context::project_completion_review_state(unit)
+        .expect("typed attempt should project the exact bound reviewer identity");
+    crate::session::tests::install_host_completion_fixture(
+        parent_session.as_ref(),
+        "root",
+        completion_state,
+    )
+    .await
+    .expect("host test fixture should persist the exact typed review generation");
+}
+
+#[tokio::test]
+async fn expired_completion_review_deadline_aborts_only_the_bound_readonly_generation() {
+    const REVIEWER_ROLE: &str = "completion_reviewer";
+    const WORKER_ROLE: &str = "worker";
+
+    let server = start_mock_server().await;
+    let (request_arrival_tx, mut request_arrival_rx) =
+        tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body = request
+                .body_json::<serde_json::Value>()
+                .expect("Responses API request body should be JSON");
+            request_arrival_tx
+                .send(body)
+                .expect("test should keep the request-arrival receiver open");
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let (home, mut config) = test_config().await;
+    config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
+    config.model_provider.supports_websockets = false;
+    config.rencrow_execution_guard = Some(codex_config::RencrowExecutionGuard {
+        task_kind: Some(codex_config::RencrowTaskKind::ReadOnly),
+        ..Default::default()
+    });
+    config.agent_roles.insert(
+        REVIEWER_ROLE.to_string(),
+        AgentRoleConfig {
+            enabled: Some(true),
+            description: Some("Read-only completion reviewer".into()),
+            config_file: None,
+            nickname_candidates: None,
+        },
+    );
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+    assert!(
+        harness.state_db.is_some(),
+        "V1 cold resume requires the SQLite-backed agent graph store"
+    );
+    let (parent_thread_id, parent_thread) = harness.start_thread().await;
+    let control = parent_thread.session.services.agent_control.clone();
+    let (_accepted_review_workspace, target_artifact_ref) =
+        record_accepted_review_target(&parent_thread.session).await;
+
+    let reviewer_thread_id = control
+        .spawn_agent_with_metadata(
+            harness.config.clone(),
+            text_input("Review the accepted artifact. Stay read-only."),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: Some(
+                    AgentPath::root()
+                        .join(REVIEWER_ROLE)
+                        .expect("reviewer agent path"),
+                ),
+                agent_nickname: None,
+                agent_role: Some(REVIEWER_ROLE.into()),
+            })),
+            SpawnAgentOptions {
+                parent_thread_id: Some(parent_thread_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("registered completion reviewer should start")
+        .thread_id;
+    assert_eq!(
+        control
+            .get_agent_metadata(reviewer_thread_id)
+            .and_then(|metadata| metadata.agent_role),
+        Some(REVIEWER_ROLE.to_string()),
+        "parent-bound registry should retain the reviewer role"
+    );
+    let worker_thread_id = control
+        .spawn_agent_with_metadata(
+            harness.config.clone(),
+            text_input("Inspect the test fixture."),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: Some(
+                    AgentPath::root()
+                        .join(WORKER_ROLE)
+                        .expect("worker agent path"),
+                ),
+                agent_nickname: None,
+                agent_role: Some(WORKER_ROLE.into()),
+            })),
+            SpawnAgentOptions {
+                parent_thread_id: Some(parent_thread_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("registered ordinary worker should start")
+        .thread_id;
+
+    let reviewer_thread = harness
+        .manager
+        .get_thread(reviewer_thread_id)
+        .await
+        .expect("reviewer child remains registered");
+    let worker_thread = harness
+        .manager
+        .get_thread(worker_thread_id)
+        .await
+        .expect("worker child remains registered");
+    let expected_multi_agent_version = Some(codex_protocol::protocol::MultiAgentVersion::V1);
+    assert_eq!(
+        parent_thread.multi_agent_version(),
+        expected_multi_agent_version,
+        "test parent should use the requested agent protocol version"
+    );
+    assert_eq!(
+        reviewer_thread.multi_agent_version(),
+        expected_multi_agent_version,
+        "reviewer should use the requested agent protocol version"
+    );
+    assert_eq!(
+        worker_thread.multi_agent_version(),
+        expected_multi_agent_version,
+        "ordinary worker should use the requested agent protocol version"
+    );
+
+    let (reviewer_turn_id, reviewer_status) =
+        reviewer_thread.session.agent_status_generation().await;
+    let reviewer_turn_id = reviewer_turn_id.expect("reviewer regular turn generation");
+    assert!(!crate::agent::status::is_final(&reviewer_status));
+    let (worker_turn_id, worker_status) = worker_thread.session.agent_status_generation().await;
+    let worker_turn_id = worker_turn_id.expect("worker regular turn generation");
+    assert!(!crate::agent::status::is_final(&worker_status));
+
+    let mut arrived_turns = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let request = request_arrival_rx
+            .recv()
+            .await
+            .expect("each child turn should dispatch a Responses API request");
+        let client_metadata = request
+            .get("client_metadata")
+            .and_then(serde_json::Value::as_object)
+            .expect("Responses API request should carry client metadata");
+        let thread_id = client_metadata
+            .get("thread_id")
+            .and_then(serde_json::Value::as_str)
+            .expect("Responses API request should identify its thread");
+        let turn_id = client_metadata
+            .get("turn_id")
+            .and_then(serde_json::Value::as_str)
+            .expect("Responses API request should identify its turn");
+        arrived_turns.push((thread_id.to_string(), turn_id.to_string()));
+    }
+    assert_eq!(
+        arrived_turns.len(),
+        2,
+        "both child requests should be observed at the mock model"
+    );
+    assert!(
+        arrived_turns.contains(&(reviewer_thread_id.to_string(), reviewer_turn_id.clone())),
+        "reviewer request should belong to the exact active reviewer generation"
+    );
+    assert!(
+        arrived_turns.contains(&(worker_thread_id.to_string(), worker_turn_id.clone())),
+        "worker request should belong to the exact active worker generation"
+    );
+
+    let wrong_generation = format!("{reviewer_turn_id}-stale");
+    let wrong_generation_result = control
+        .abort_completion_review_turn_if_model_only(
+            parent_thread_id,
+            reviewer_thread_id,
+            &wrong_generation,
+            REVIEWER_ROLE,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        wrong_generation_result,
+        crate::agent::CompletionReviewAbort::Unsafe { .. }
+    ));
+    assert_eq!(
+        reviewer_thread
+            .session
+            .agent_status_generation()
+            .await
+            .0
+            .as_deref(),
+        Some(reviewer_turn_id.as_str()),
+        "a stale deadline identity must not stop the active generation"
+    );
+
+    install_completion_review_deadline_fixture(
+        &parent_thread.session,
+        reviewer_thread_id,
+        &reviewer_turn_id,
+        REVIEWER_ROLE,
+        &target_artifact_ref,
+        chrono::Utc::now().timestamp_millis() - 1,
+    )
+    .await;
+
+    parent_thread
+        .session
+        .enforce_due_completion_review_deadlines()
+        .await;
+
+    let first = parent_thread
+        .session
+        .rencrow_completion_state("root")
+        .await
+        .expect("review deadline outcome should persist");
+    assert!(
+        !first.paused,
+        "deadline fixture is active before thread shutdown"
+    );
+    let deadline_evidence = first.units[0].review_evidence.as_ref();
+    let deadline_reason =
+        deadline_evidence.and_then(|evidence| evidence.deadline_escalation.as_deref());
+    let deadline_fingerprint =
+        deadline_evidence.and_then(|evidence| evidence.deadline_safety_fingerprint.as_deref());
+
+    let (observed_reviewer_turn_id, reviewer_status) = control
+        .get_agent_status_generation(reviewer_thread_id)
+        .await
+        .expect("reviewer status remains observable");
+    assert_eq!(
+        observed_reviewer_turn_id.as_deref(),
+        Some(reviewer_turn_id.as_str())
+    );
+    assert!(
+        matches!(
+            reviewer_status,
+            AgentStatus::Errored(ref reason) if reason == "ReviewEnded"
+        ),
+        "expected reviewer generation {reviewer_turn_id} to end with ReviewEnded; observed status: {reviewer_status:?}; persisted deadline escalation: {deadline_reason:?}; safety fingerprint: {deadline_fingerprint:?}"
+    );
+    let (observed_worker_turn_id, worker_status) = control
+        .get_agent_status_generation(worker_thread_id)
+        .await
+        .expect("ordinary worker status remains observable");
+    assert_eq!(
+        observed_worker_turn_id.as_deref(),
+        Some(worker_turn_id.as_str())
+    );
+    assert!(!crate::agent::status::is_final(&worker_status));
+
+    assert_eq!(
+        first.units[0].status,
+        codex_history::task_context::UnitStatus::Failed
+    );
+    let evidence = first.units[0]
+        .review_evidence
+        .as_ref()
+        .expect("review generation evidence remains bound");
+    assert_eq!(evidence.reviewer_turn_id, reviewer_turn_id);
+    assert_eq!(evidence.wait_result_ref, None);
+    assert!(
+        evidence
+            .deadline_escalation
+            .as_deref()
+            .is_some_and(|reason| reason.contains("exact model-only turn was stopped"))
+    );
+    let fingerprint = evidence
+        .deadline_safety_fingerprint
+        .as_deref()
+        .expect("durable deadline outcome has a safety fingerprint");
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(
+        first
+            .next_action
+            .as_deref()
+            .is_some_and(|action| action.contains("Do not wait for or resubmit the same reviewer"))
+    );
+    assert!(
+        !parent_thread
+            .session
+            .has_pending_completion_review_deadline()
+            .await
+    );
+
+    let reviewer_deadline_escalations = parent_thread
+        .session
+        .completion_review_deadline_escalations(&[reviewer_thread_id])
+        .await;
+    assert_eq!(
+        reviewer_deadline_escalations
+            .get(&reviewer_thread_id)
+            .map(|(turn_id, _)| turn_id.as_str()),
+        Some(reviewer_turn_id.as_str())
+    );
+
+    let reviewer_send_error = control
+        .send_input(
+            reviewer_thread_id,
+            text_input("Please continue the expired review."),
+            Default::default(),
+        )
+        .await
+        .expect_err("same-generation reviewer input must be withheld after escalation");
+    assert!(matches!(
+        reviewer_send_error.details(),
+        CodexErrorDetails::InvalidRequest(message)
+            if message.contains("completion reviewer deadline expired")
+                && message.contains("input was withheld")
+    ));
+    let (reviewer_turn_after_send, reviewer_status_after_send) = control
+        .get_agent_status_generation(reviewer_thread_id)
+        .await
+        .expect("reviewer stays observable after denied input");
+    assert_eq!(
+        reviewer_turn_after_send.as_deref(),
+        Some(reviewer_turn_id.as_str())
+    );
+    assert!(matches!(
+        reviewer_status_after_send,
+        AgentStatus::Errored(ref reason) if reason == "ReviewEnded"
+    ));
+
+    let worker_submission = control
+        .send_input(
+            worker_thread_id,
+            text_input("Continue the ordinary worker task."),
+            Default::default(),
+        )
+        .await
+        .expect("ordinary worker steering must remain allowed");
+    assert!(!worker_submission.is_empty());
+    let (worker_turn_after_send, worker_status_after_send) = control
+        .get_agent_status_generation(worker_thread_id)
+        .await
+        .expect("ordinary worker stays observable after steering");
+    assert_eq!(
+        worker_turn_after_send.as_deref(),
+        Some(worker_turn_id.as_str())
+    );
+    assert!(!crate::agent::status::is_final(&worker_status_after_send));
+
+    reviewer_thread.ensure_rollout_materialized().await;
+    reviewer_thread
+        .flush_rollout()
+        .await
+        .expect("ReviewEnded rollout should be flushed");
+    let stored = reviewer_thread
+        .read_thread(
+            /*include_archived*/ true, /*include_history*/ true,
+        )
+        .await
+        .expect("read durable reviewer history");
+    assert!(stored.history.is_some_and(|history| {
+        history.items.iter().any(|item| {
+            matches!(
+                item,
+                RolloutItem::EventMsg(EventMsg::TurnAborted(event))
+                    if event.turn_id.as_deref() == Some(reviewer_turn_id.as_str())
+                        && event.reason == TurnAbortReason::ReviewEnded
+            )
+        })
+    }));
+
+    parent_thread
+        .session
+        .enforce_due_completion_review_deadlines()
+        .await;
+    let second = parent_thread
+        .session
+        .rencrow_completion_state("root")
+        .await
+        .expect("repeated deadline enforcement should remain observable");
+    assert_eq!(
+        second, first,
+        "same expired generation is not escalated twice"
+    );
+
+    assert!(
+        worker_thread
+            .session
+            .abort_turn_if_active(&worker_turn_id, TurnAbortReason::Interrupted)
+            .await,
+        "test cleanup should stop only the still-active worker generation"
+    );
+
+    // This is an isolated V1 Core integration path: the delayed Responses API
+    // mock above intentionally leaves the reviewer unanswered; no external model
+    // or gateway participates in this timeout and cold-resume regression.
+    persist_thread_for_tree_resume(&parent_thread, "parent persisted after review timeout").await;
+    persist_thread_for_tree_resume(&reviewer_thread, "reviewer persisted after ReviewEnded").await;
+    let shutdown = harness
+        .manager
+        .shutdown_all_threads_bounded(Duration::from_secs(5))
+        .await;
+    assert!(shutdown.submit_failed.is_empty());
+    assert!(shutdown.timed_out.is_empty());
+
+    let resumed_manager = ThreadManager::with_models_provider_home_and_state_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        harness.config.model_provider.clone(),
+        harness.config.codex_home.to_path_buf(),
+        std::sync::Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        harness.state_db.clone(),
+    );
+    let resumed_control = resumed_manager.agent_control();
+    assert_eq!(
+        resumed_control
+            .resume_agent_from_rollout(
+                harness.config.clone(),
+                parent_thread_id,
+                SessionSource::Exec,
+            )
+            .await
+            .expect("parent cold resume should succeed"),
+        parent_thread_id
+    );
+    assert!(
+        resumed_control
+            .ensure_agent_known(reviewer_thread_id)
+            .is_ok(),
+        "V1 tree resume should restore the persisted reviewer identity"
+    );
+    let resumed_parent = resumed_manager
+        .get_thread(parent_thread_id)
+        .await
+        .expect("resumed parent remains loaded");
+    let resumed_reviewer = resumed_manager
+        .get_thread(reviewer_thread_id)
+        .await
+        .expect("V1 tree resume should reload the reviewer child");
+    assert_eq!(
+        resumed_reviewer.multi_agent_version(),
+        Some(codex_protocol::protocol::MultiAgentVersion::V1)
+    );
+    let (resumed_reviewer_turn, resumed_reviewer_status) = resumed_control
+        .get_agent_status_generation(reviewer_thread_id)
+        .await
+        .expect("resumed reviewer generation should remain observable");
+    assert_eq!(
+        resumed_reviewer_turn.as_deref(),
+        Some(evidence.reviewer_turn_id.as_str())
+    );
+    assert!(matches!(
+        resumed_reviewer_status,
+        AgentStatus::Errored(ref reason) if reason == "ReviewEnded"
+    ));
+    let resumed_state = resumed_parent
+        .session
+        .rencrow_completion_state("root")
+        .await
+        .expect("deadline outcome should survive parent cold resume");
+    assert!(resumed_state.paused, "unfinished parent pauses on shutdown");
+    let mut expected_after_shutdown = first.clone();
+    expected_after_shutdown.paused = true;
+    assert_eq!(resumed_state, expected_after_shutdown);
+    assert_eq!(
+        resumed_state.units[0]
+            .review_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.wait_result_ref.as_deref()),
+        None,
+        "a timed-out reviewer without a result must not be represented as collected"
+    );
+    assert!(
+        !resumed_parent
+            .session
+            .has_pending_completion_review_deadline()
+            .await,
+        "a terminally escalated generation must not become pending again after resume"
+    );
+
+    let retry_result = resumed_control
+        .send_input(
+            reviewer_thread_id,
+            text_input("Retry the same expired completion review generation."),
+            Default::default(),
+        )
+        .await
+        .expect_err("cold resume must reject resubmitting the uncollected reviewer generation");
+    assert!(matches!(
+        retry_result.details(),
+        CodexErrorDetails::InvalidRequest(message)
+            if message.contains("completion reviewer deadline expired")
+                && message.contains("input was withheld")
+    ));
+    assert!(
+        request_arrival_rx.try_recv().is_err(),
+        "the rejected follow-up must not dispatch another model request"
+    );
+
+    // Exercise the actual V1 wait handler after resume. This collects the terminal
+    // ReviewEnded status into the parent's durable review result, while preserving
+    // the earlier exact abort event as the source of failure evidence.
+    let wait_call_id = "cold-resume-review-wait";
+    let wait_turn = resumed_parent.session.new_default_turn().await;
+    let wait_payload = ToolPayload::Function {
+        arguments: serde_json::json!({
+            "targets": [reviewer_thread_id.to_string()],
+            "timeout_ms": 1000
+        })
+        .to_string(),
+    };
+    let wait_output = crate::tools::handlers::multi_agents::WaitAgentHandler::default()
+        .handle(ToolInvocation {
+            session: std::sync::Arc::clone(&resumed_parent.session),
+            step_context: StepContext::for_test(std::sync::Arc::clone(&wait_turn)),
+            turn: wait_turn,
+            cancellation_token: CancellationToken::new(),
+            tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::turn_diff_tracker::TurnDiffTracker::default(),
+            )),
+            call_id: wait_call_id.to_string(),
+            tool_name: codex_tools::ToolName::namespaced(
+                crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE,
+                "wait_agent",
+            ),
+            source: ToolCallSource::Direct,
+            payload: wait_payload,
+        })
+        .await
+        .expect("native wait_agent should collect the resumed terminal reviewer");
+    let wait_result: serde_json::Value = serde_json::from_str(
+        &crate::tools::context::ToolOutput::log_output(wait_output.as_ref()),
+    )
+    .expect("native wait_agent result should be JSON");
+    assert_eq!(wait_result["timed_out"], false);
+    let wait_statuses: std::collections::HashMap<String, AgentStatus> =
+        serde_json::from_value(wait_result["status"].clone())
+            .expect("native wait_agent should report terminal statuses");
+    assert!(
+        wait_statuses.values().any(
+            |status| matches!(status, AgentStatus::Errored(reason) if reason == "ReviewEnded")
+        )
+    );
+    let collected_state = resumed_parent
+        .session
+        .rencrow_completion_state("root")
+        .await
+        .expect("native wait result should update the parent review state");
+    assert!(
+        collected_state.paused,
+        "cold-resume wait collection must not unpause the shutdown parent"
+    );
+    let collected_evidence = collected_state.units[0]
+        .review_evidence
+        .as_ref()
+        .expect("review evidence should remain available after collection");
+    assert_eq!(
+        collected_state.units[0].status,
+        codex_history::task_context::UnitStatus::Failed
+    );
+    assert!(collected_evidence.wait_result_ref.is_some());
+    assert_eq!(
+        collected_evidence.wait_call_id.as_deref(),
+        Some(wait_call_id)
+    );
+
+    let resumed_abort = resumed_control
+        .persisted_completion_review_abort_evidence(
+            parent_thread_id,
+            reviewer_thread_id,
+            &evidence.reviewer_turn_id,
+            REVIEWER_ROLE,
+        )
+        .await
+        .expect("the exact ReviewEnded event remains collectable after cold resume");
+    assert_eq!(
+        resumed_abort.event.turn_id.as_deref(),
+        Some(evidence.reviewer_turn_id.as_str())
+    );
+    assert_eq!(resumed_abort.owner.thread_id, reviewer_thread_id);
+    assert_eq!(resumed_abort.owner.parent_thread_id, Some(parent_thread_id));
+    assert_eq!(
+        resumed_abort.owner.agent_role.as_deref(),
+        Some(REVIEWER_ROLE)
+    );
+}
+
+#[tokio::test]
+async fn wait_agent_enforces_live_review_deadline_and_collects_once() {
+    const REVIEWER_ROLE: &str = "completion_reviewer";
+
+    let server = start_mock_server().await;
+    let (request_arrival_tx, mut request_arrival_rx) =
+        tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body = request
+                .body_json::<serde_json::Value>()
+                .expect("Responses API request body should be JSON");
+            request_arrival_tx
+                .send(body)
+                .expect("test should keep the request-arrival receiver open");
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (home, mut config) = test_config().await;
+    config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
+    config.model_provider.supports_websockets = false;
+    config.rencrow_execution_guard = Some(codex_config::RencrowExecutionGuard {
+        task_kind: Some(codex_config::RencrowTaskKind::ReadOnly),
+        ..Default::default()
+    });
+    config.agent_roles.insert(
+        REVIEWER_ROLE.to_string(),
+        AgentRoleConfig {
+            enabled: Some(true),
+            description: Some("Read-only completion reviewer".into()),
+            config_file: None,
+            nickname_candidates: None,
+        },
+    );
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+    assert!(
+        harness.state_db.is_some(),
+        "cold resume requires the SQLite-backed agent graph store"
+    );
+    let (parent_thread_id, parent_thread) = harness.start_thread().await;
+    let control = parent_thread.session.services.agent_control.clone();
+    let (_accepted_review_workspace, target_artifact_ref) =
+        record_accepted_review_target(&parent_thread.session).await;
+
+    let reviewer_thread_id = control
+        .spawn_agent_with_metadata(
+            harness.config.clone(),
+            text_input("Review the accepted artifact. Stay read-only."),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: Some(
+                    AgentPath::root()
+                        .join(REVIEWER_ROLE)
+                        .expect("reviewer agent path"),
+                ),
+                agent_nickname: None,
+                agent_role: Some(REVIEWER_ROLE.into()),
+            })),
+            SpawnAgentOptions {
+                parent_thread_id: Some(parent_thread_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("registered completion reviewer should start")
+        .thread_id;
+    let reviewer_thread = harness
+        .manager
+        .get_thread(reviewer_thread_id)
+        .await
+        .expect("reviewer child remains registered");
+    let mut initial_thread_ids = harness.manager.list_thread_ids().await;
+    initial_thread_ids.sort_by_key(std::string::ToString::to_string);
+    let mut expected_initial_thread_ids = vec![parent_thread_id, reviewer_thread_id];
+    expected_initial_thread_ids.sort_by_key(std::string::ToString::to_string);
+    assert_eq!(
+        initial_thread_ids, expected_initial_thread_ids,
+        "isolated manager should contain only the parent and reviewer"
+    );
+    assert_eq!(
+        parent_thread.multi_agent_version(),
+        Some(codex_protocol::protocol::MultiAgentVersion::V1)
+    );
+    assert_eq!(
+        reviewer_thread.multi_agent_version(),
+        Some(codex_protocol::protocol::MultiAgentVersion::V1)
+    );
+    let (reviewer_turn_id, reviewer_status) =
+        reviewer_thread.session.agent_status_generation().await;
+    let reviewer_turn_id = reviewer_turn_id.expect("reviewer regular turn generation");
+    assert!(!crate::agent::status::is_final(&reviewer_status));
+
+    let request = timeout(Duration::from_secs(5), request_arrival_rx.recv())
+        .await
+        .expect("reviewer request should arrive at the loopback mock")
+        .expect("reviewer request should remain observable");
+    let metadata = request["client_metadata"]
+        .as_object()
+        .expect("Responses API request should carry client metadata");
+    let reviewer_thread_id_string = reviewer_thread_id.to_string();
+    assert_eq!(
+        metadata
+            .get("thread_id")
+            .and_then(serde_json::Value::as_str),
+        Some(reviewer_thread_id_string.as_str())
+    );
+    assert_eq!(
+        metadata.get("turn_id").and_then(serde_json::Value::as_str),
+        Some(reviewer_turn_id.as_str())
+    );
+    assert!(
+        request_arrival_rx.try_recv().is_err(),
+        "one reviewer generation should produce exactly one initial model request"
+    );
+
+    let deadline_unix_ms = chrono::Utc::now().timestamp_millis() + 2_500;
+    let reviewer_model = reviewer_thread.config_snapshot().await.model;
+    install_typed_completion_review_deadline_fixture(
+        &parent_thread.session,
+        reviewer_thread_id,
+        &reviewer_turn_id,
+        REVIEWER_ROLE,
+        &reviewer_model,
+        &target_artifact_ref,
+        deadline_unix_ms,
+    )
+    .await;
+    assert_eq!(
+        parent_thread
+            .session
+            .next_completion_review_deadline(&[reviewer_thread_id])
+            .await,
+        Some(deadline_unix_ms),
+        "the host deadline should be projected onto this exact reviewer"
+    );
+    let bound_review = parent_thread
+        .session
+        .rencrow_completion_state("root")
+        .await
+        .expect("typed review fixture should be installed");
+    let bound_attempt = bound_review.units[0]
+        .review_state
+        .as_ref()
+        .and_then(|review| review.active_attempt.as_ref())
+        .expect("live deadline fixture should use the canonical active attempt");
+    assert_eq!(
+        bound_attempt.status,
+        codex_history::task_context::CompletionReviewAttemptStatus::Bound
+    );
+    assert_eq!(bound_attempt.attempt_id, "review-spawn-call-1");
+    assert_eq!(
+        bound_attempt.reviewer_thread_id.as_deref(),
+        Some(reviewer_thread_id_string.as_str())
+    );
+    assert_eq!(
+        bound_attempt.reviewer_turn_id.as_deref(),
+        Some(reviewer_turn_id.as_str())
+    );
+    assert_eq!(bound_attempt.deadline_unix_ms, Some(deadline_unix_ms));
+
+    let wait_call_id = "live-review-deadline-wait";
+    let wait_turn = parent_thread.session.new_default_turn().await;
+    let wait_payload = ToolPayload::Function {
+        arguments: serde_json::json!({
+            "targets": [reviewer_thread_id.to_string()],
+            "timeout_ms": 30_000
+        })
+        .to_string(),
+    };
+    let remaining_ms = deadline_unix_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
+    assert!(
+        remaining_ms >= 1_000,
+        "test must enter wait well before the deadline"
+    );
+    let minimum_wait =
+        Duration::from_millis(remaining_ms as u64).saturating_sub(Duration::from_millis(100));
+    let wait_started_at = std::time::Instant::now();
+    let wait_output = timeout(
+        Duration::from_secs(10),
+        crate::tools::handlers::multi_agents::WaitAgentHandler::default().handle(ToolInvocation {
+            session: std::sync::Arc::clone(&parent_thread.session),
+            step_context: StepContext::for_test(std::sync::Arc::clone(&wait_turn)),
+            turn: wait_turn,
+            cancellation_token: CancellationToken::new(),
+            tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::turn_diff_tracker::TurnDiffTracker::default(),
+            )),
+            call_id: wait_call_id.to_string(),
+            tool_name: codex_tools::ToolName::namespaced(
+                crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE,
+                "wait_agent",
+            ),
+            source: ToolCallSource::Direct,
+            payload: wait_payload,
+        }),
+    )
+    .await
+    .expect("wait_agent should return after the bounded review deadline")
+    .expect("wait_agent should collect the deadline terminal result");
+    assert!(
+        wait_started_at.elapsed() >= minimum_wait,
+        "wait_agent must remain pending until the live deadline expires"
+    );
+    let wait_result: serde_json::Value = serde_json::from_str(
+        &crate::tools::context::ToolOutput::log_output(wait_output.as_ref()),
+    )
+    .expect("wait_agent result should be JSON");
+    assert_eq!(wait_result["timed_out"], false);
+    let wait_statuses: std::collections::HashMap<String, AgentStatus> =
+        serde_json::from_value(wait_result["status"].clone())
+            .expect("wait_agent should report the terminal reviewer status");
+    assert_eq!(wait_statuses.len(), 1);
+    assert!(
+        wait_statuses.values().any(
+            |status| matches!(status, AgentStatus::Errored(reason) if reason == "ReviewEnded")
+        )
+    );
+    let (collected_turn_id, reviewer_status) = control
+        .get_agent_status_generation(reviewer_thread_id)
+        .await
+        .expect("reviewer terminal generation should remain observable");
+    assert_eq!(
+        collected_turn_id.as_deref(),
+        Some(reviewer_turn_id.as_str())
+    );
+    assert!(matches!(
+        reviewer_status,
+        AgentStatus::Errored(ref reason) if reason == "ReviewEnded"
+    ));
+    assert!(
+        request_arrival_rx.try_recv().is_err(),
+        "deadline enforcement and collection must not dispatch a second reviewer request"
+    );
+
+    let collected_state = parent_thread
+        .session
+        .rencrow_completion_state("root")
+        .await
+        .expect("deadline and wait receipt should persist in host completion state");
+    assert!(
+        !collected_state.paused,
+        "deadline fixture is active before thread shutdown"
+    );
+    assert_eq!(
+        collected_state.units[0].status,
+        codex_history::task_context::UnitStatus::Failed
+    );
+    let evidence = collected_state.units[0]
+        .review_evidence
+        .as_ref()
+        .expect("collected review evidence should remain available");
+    assert_eq!(evidence.reviewer_turn_id, reviewer_turn_id);
+    assert!(evidence.wait_result_ref.is_some());
+    assert_eq!(evidence.wait_call_id.as_deref(), Some(wait_call_id));
+    assert!(
+        evidence
+            .deadline_escalation
+            .as_deref()
+            .is_some_and(|reason| reason.contains("exact model-only turn was stopped"))
+    );
+    let fingerprint = evidence
+        .deadline_safety_fingerprint
+        .as_deref()
+        .expect("deadline terminal should persist its safety fingerprint");
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(
+        !parent_thread
+            .session
+            .has_pending_completion_review_deadline()
+            .await,
+        "collected terminal review should not leave a pending deadline"
+    );
+
+    reviewer_thread.ensure_rollout_materialized().await;
+    reviewer_thread
+        .flush_rollout()
+        .await
+        .expect("ReviewEnded event should be flushed");
+    let stored = reviewer_thread
+        .read_thread(
+            /*include_archived*/ true, /*include_history*/ true,
+        )
+        .await
+        .expect("read durable reviewer history");
+    let review_ended_event_count = stored
+        .history
+        .expect("reviewer history should be present after flush")
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                RolloutItem::EventMsg(EventMsg::TurnAborted(event))
+                    if event.turn_id.as_deref() == Some(reviewer_turn_id.as_str())
+                        && event.reason == TurnAbortReason::ReviewEnded
+            )
+        })
+        .count();
+    assert_eq!(
+        review_ended_event_count, 1,
+        "the exact reviewer generation should have one durable ReviewEnded event"
+    );
+
+    parent_thread.ensure_rollout_materialized().await;
+    parent_thread
+        .flush_rollout()
+        .await
+        .expect("parent completion snapshot should be flushed before cold resume");
+    let shutdown = harness
+        .manager
+        .shutdown_all_threads_bounded(Duration::from_secs(5))
+        .await;
+    assert!(shutdown.submit_failed.is_empty());
+    assert!(shutdown.timed_out.is_empty());
+
+    let resumed_manager = ThreadManager::with_models_provider_home_and_state_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        harness.config.model_provider.clone(),
+        harness.config.codex_home.to_path_buf(),
+        std::sync::Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        harness.state_db.clone(),
+    );
+    let resumed_control = resumed_manager.agent_control();
+    assert_eq!(
+        resumed_control
+            .resume_agent_from_rollout(
+                harness.config.clone(),
+                parent_thread_id,
+                SessionSource::Exec,
+            )
+            .await
+            .expect("parent cold resume should succeed"),
+        parent_thread_id
+    );
+    assert!(
+        resumed_control
+            .ensure_agent_known(reviewer_thread_id)
+            .is_ok()
+    );
+    let mut resumed_thread_ids = resumed_manager.list_thread_ids().await;
+    resumed_thread_ids.sort_by_key(std::string::ToString::to_string);
+    let mut expected_resumed_thread_ids = vec![parent_thread_id, reviewer_thread_id];
+    expected_resumed_thread_ids.sort_by_key(std::string::ToString::to_string);
+    assert_eq!(
+        resumed_thread_ids, expected_resumed_thread_ids,
+        "cold resume should keep exactly the parent and existing reviewer threads"
+    );
+    let resumed_parent = resumed_manager
+        .get_thread(parent_thread_id)
+        .await
+        .expect("resumed parent remains loaded");
+    let resumed_reviewer = resumed_manager
+        .get_thread(reviewer_thread_id)
+        .await
+        .expect("cold resume should restore the collected reviewer child");
+    assert_eq!(
+        resumed_reviewer.multi_agent_version(),
+        Some(codex_protocol::protocol::MultiAgentVersion::V1)
+    );
+    let (resumed_reviewer_turn, resumed_reviewer_status) = resumed_control
+        .get_agent_status_generation(reviewer_thread_id)
+        .await
+        .expect("resumed reviewer generation should remain observable");
+    assert_eq!(
+        resumed_reviewer_turn.as_deref(),
+        Some(reviewer_turn_id.as_str())
+    );
+    assert!(matches!(
+        resumed_reviewer_status,
+        AgentStatus::Errored(ref reason) if reason == "ReviewEnded"
+    ));
+    let resumed_state = resumed_parent
+        .session
+        .rencrow_completion_state("root")
+        .await
+        .expect("deadline and collected wait receipt should survive cold resume");
+    assert!(resumed_state.paused, "unfinished parent pauses on shutdown");
+    let mut expected_after_shutdown = collected_state.clone();
+    expected_after_shutdown.paused = true;
+    assert_eq!(resumed_state, expected_after_shutdown);
+    let resumed_evidence = resumed_state.units[0]
+        .review_evidence
+        .as_ref()
+        .expect("cold-resumed review evidence should remain available");
+    assert_eq!(resumed_evidence.reviewer_turn_id, reviewer_turn_id);
+    assert!(resumed_evidence.wait_result_ref.is_some());
+    assert_eq!(resumed_evidence.wait_call_id.as_deref(), Some(wait_call_id));
+    assert!(
+        !resumed_parent
+            .session
+            .has_pending_completion_review_deadline()
+            .await,
+        "collected ReviewEnded generation must not become pending after cold resume"
+    );
+    let resumed_abort = resumed_control
+        .persisted_completion_review_abort_evidence(
+            parent_thread_id,
+            reviewer_thread_id,
+            &reviewer_turn_id,
+            REVIEWER_ROLE,
+        )
+        .await
+        .expect("exact ReviewEnded evidence should remain durable after cold resume");
+    assert_eq!(
+        resumed_abort.event.turn_id.as_deref(),
+        Some(reviewer_turn_id.as_str())
+    );
+    assert_eq!(resumed_abort.owner.thread_id, reviewer_thread_id);
+    assert_eq!(resumed_abort.owner.parent_thread_id, Some(parent_thread_id));
+    assert_eq!(
+        resumed_abort.owner.agent_role.as_deref(),
+        Some(REVIEWER_ROLE)
+    );
+    assert!(
+        request_arrival_rx.try_recv().is_err(),
+        "cold resume must not start or send another reviewer generation"
+    );
+    let resumed_shutdown = resumed_manager
+        .shutdown_all_threads_bounded(Duration::from_secs(5))
+        .await;
+    assert!(resumed_shutdown.submit_failed.is_empty());
+    assert!(resumed_shutdown.timed_out.is_empty());
 }
 
 #[tokio::test]
@@ -4704,6 +6375,7 @@ rencrow_read_only = true
     config.agent_roles.insert(
         "custom".to_string(),
         AgentRoleConfig {
+            enabled: None,
             description: Some("custom role".to_string()),
             config_file: Some(role_path),
             nickname_candidates: None,
@@ -5411,6 +7083,7 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
         config.agent_roles.insert(
             role_name.to_string(),
             AgentRoleConfig {
+                enabled: None,
                 description: Some(format!("{role_name} role")),
                 config_file: Some(role_path),
                 nickname_candidates: None,

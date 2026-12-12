@@ -13,6 +13,8 @@ use crate::current_time::TimeProvider;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::default_thread_environment_selections;
 use crate::mcp::McpManager;
+use crate::models_manager_binding::ModelsManagerBinding;
+use crate::models_manager_binding::select_models_manager;
 use crate::rollout::truncation;
 use crate::session::ForkPersistence;
 use crate::session::GitEnrichmentPolicy;
@@ -324,6 +326,7 @@ struct ThreadSpawnRequest {
     inherited_instructions: Option<SessionInstructions>,
     inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
     user_shell_override: Option<crate::shell::Shell>,
+    autonomous_completion_idle_resume: bool,
 }
 
 impl ThreadSpawnRequest {
@@ -345,6 +348,7 @@ impl ThreadSpawnRequest {
             inherited_instructions: None,
             inherited_exec_policy: None,
             user_shell_override: None,
+            autonomous_completion_idle_resume: false,
         }
     }
 }
@@ -402,6 +406,7 @@ pub(crate) struct ThreadManagerState {
     thread_id_generator: ThreadIdGenerator,
     auth_manager: Arc<AuthManager>,
     models_manager: SharedModelsManager,
+    models_manager_binding: ModelsManagerBinding,
     git_root_discovery: Arc<GitRootDiscovery>,
     environment_manager: Arc<EnvironmentManager>,
     starting_mcp_runtimes: std::sync::Mutex<Vec<std::sync::Weak<AtomicBool>>>,
@@ -563,6 +568,7 @@ impl ThreadManager {
                 thread_created_tx,
                 thread_id_generator: default_thread_id_generator(),
                 models_manager,
+                models_manager_binding: ModelsManagerBinding::from_config(config),
                 git_root_discovery: Arc::default(),
                 environment_manager,
                 starting_mcp_runtimes: std::sync::Mutex::new(Vec::new()),
@@ -711,8 +717,13 @@ impl ThreadManager {
                 shared_thread_instructions: Default::default(),
                 thread_created_tx,
                 thread_id_generator: default_thread_id_generator(),
-                models_manager: create_model_provider(provider, Some(auth_manager.clone()))
+                models_manager: create_model_provider(provider.clone(), Some(auth_manager.clone()))
                     .models_manager(codex_home, /*config_model_catalog*/ None),
+                models_manager_binding: ModelsManagerBinding::new(
+                    OPENAI_PROVIDER_ID.to_string(),
+                    provider,
+                    None,
+                ),
                 git_root_discovery: Arc::default(),
                 environment_manager,
                 starting_mcp_runtimes: std::sync::Mutex::new(Vec::new()),
@@ -1033,11 +1044,41 @@ impl ThreadManager {
         Ok(subtree_thread_ids)
     }
 
-    pub async fn start_thread(&self, options: StartThreadOptions) -> CodexResult<NewThread> {
-        Box::pin(self.start_thread_inner(
-            options, /*forked_from_thread_id*/ None, /*startup*/ None,
-        ))
-        .await
+    pub async fn start_thread(&self, mut options: StartThreadOptions) -> CodexResult<NewThread> {
+        use crate::session::completion_persistence::parent_handoff::runtime;
+        let mut source = None;
+        let mut settings = None;
+        if let Some(path) = options.config.rencrow_parent_handoff_file.clone() {
+            if !matches!(options.initial_history, InitialHistory::New)
+                || options.internal_parent.is_some()
+                || options.reserved_thread_id.is_some()
+                || options
+                    .session_source
+                    .as_ref()
+                    .is_some_and(SessionSource::is_non_root_agent)
+            {
+                return Err(CodexErr::InvalidRequest(
+                    "parent handoff requires one fresh root start".into(),
+                ));
+            }
+            let (predecessor, successor, expected, history) =
+                runtime::initial_history(&path, &options.config)?;
+            runtime::claim(&path, successor)?;
+            options.initial_history = InitialHistory::Forked(history);
+            options.reserved_thread_id = Some(successor);
+            source = Some(predecessor);
+            settings = Some(expected);
+        }
+        let started = Box::pin(self.start_thread_inner(options, source, /*startup*/ None)).await?;
+        if let Some(expected) = settings
+            && started.thread.thread_settings_snapshot().await != expected
+        {
+            started.thread.shutdown_and_wait().await?;
+            return Err(CodexErr::InvalidRequest(
+                "parent handoff settings differ from source; successor stopped".into(),
+            ));
+        }
+        Ok(started)
     }
 
     /// Starts a fresh internal session associated with an existing parent thread.
@@ -1243,11 +1284,36 @@ impl ThreadManager {
     #[instrument(level = "trace", skip_all)]
     pub async fn resume_thread_with_history(
         &self,
+        config: Config,
+        initial_history: InitialHistory,
+        auth_manager: Arc<AuthManager>,
+        parent_trace: Option<W3cTraceContext>,
+        client_mcp_extensions: ClientMcpExtensions,
+    ) -> CodexResult<NewThread> {
+        Box::pin(self.resume_thread_with_history_for_completion(
+            config,
+            initial_history,
+            auth_manager,
+            parent_trace,
+            client_mcp_extensions,
+            false,
+        ))
+        .await
+    }
+
+    /// Resumes persisted history and optionally starts one safe autonomous completion turn.
+    ///
+    /// Recorded child role security and the owner ceiling are applied here so every public
+    /// resume entry point passes through the same gate.
+    #[instrument(level = "trace", skip_all)]
+    pub async fn resume_thread_with_history_for_completion(
+        &self,
         mut config: Config,
         initial_history: InitialHistory,
         auth_manager: Arc<AuthManager>,
         parent_trace: Option<W3cTraceContext>,
         client_mcp_extensions: ClientMcpExtensions,
+        autonomous_completion_idle_resume: bool,
     ) -> CodexResult<NewThread> {
         let resumed_metadata = match &initial_history {
             InitialHistory::Resumed(resumed) => {
@@ -1308,6 +1374,9 @@ impl ThreadManager {
                 let session_configured = thread
                     .startup_metadata()
                     .to_session_configured_event(initial_history.get_event_msgs());
+                // A recorded v2 child returns through its loaded parent without starting a turn,
+                // even when an autonomous completion resume was requested; staying idle is the
+                // safe choice because its parent drives the completion turn.
                 return Ok(NewThread {
                     thread_id: resumed_metadata.id,
                     session_configured,
@@ -1361,12 +1430,9 @@ impl ThreadManager {
             client_mcp_extensions,
             ..StartThreadOptions::new(config)
         };
-        Box::pin(self.state.spawn_thread(ThreadSpawnRequest::new(
-            options,
-            auth_manager,
-            agent_control,
-        )))
-        .await
+        let mut request = ThreadSpawnRequest::new(options, auth_manager, agent_control);
+        request.autonomous_completion_idle_resume = autonomous_completion_idle_resume;
+        Box::pin(self.state.spawn_thread(request)).await
     }
 
     pub(crate) async fn start_thread_with_user_shell_override_for_tests(
@@ -2281,6 +2347,7 @@ impl ThreadManagerState {
             inherited_instructions,
             inherited_exec_policy,
             user_shell_override,
+            autonomous_completion_idle_resume,
         } = request;
         let StartThreadOptions {
             mut config,
@@ -2448,6 +2515,12 @@ impl ThreadManagerState {
         };
         let attachment_source =
             forked_from_thread_id.filter(|_| matches!(&initial_history, InitialHistory::Forked(_)));
+        let models_manager = select_models_manager(
+            &config,
+            Arc::clone(&auth_manager),
+            &self.models_manager,
+            &self.models_manager_binding,
+        );
         let (session, io) = Session::spawn(SessionSpawnArgs {
             startup,
             config,
@@ -2455,7 +2528,7 @@ impl ThreadManagerState {
             instructions,
             installation_id: self.installation_id.clone(),
             auth_manager,
-            models_manager: Arc::clone(&self.models_manager),
+            models_manager,
             git_root_discovery: Arc::clone(&self.git_root_discovery),
             environment_manager: Arc::clone(&self.environment_manager),
             skills_service: Arc::clone(&self.skills_service),
@@ -2545,6 +2618,21 @@ impl ThreadManagerState {
         }
         if is_resumed_thread {
             new_thread.thread.emit_thread_resume_lifecycle().await;
+        }
+        if new_thread
+            .thread
+            .session
+            .autonomous_completion_is_parent_session()
+            .await
+        {
+            crate::agent::completion_recovery::start(
+                &new_thread.thread,
+                !autonomous_completion_idle_resume,
+            )
+            .await;
+        }
+        if is_resumed_thread && autonomous_completion_idle_resume {
+            crate::agent::autonomous_completion::wake_after_cold_resume(&new_thread.thread).await;
         }
         Ok(new_thread)
     }

@@ -1,3 +1,4 @@
+// Modified by RenCrow Switch Core, 2026-11-24: preserve implicit saved multi-agent mode in the sample.
 // Modified by RenCrow Switch Core, 2026-09-29: initialize the fork-owned Config fields.
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -227,6 +228,10 @@ fn new_config(model: Option<String>, arg0_paths: Arg0DispatchPaths) -> anyhow::R
         include_environment_context: false,
         compact_prompt: None,
         rencrow_compaction: false,
+        rencrow_autonomous_completion: false,
+        rencrow_parent_handoff_dir: None,
+        rencrow_parent_handoff_file: None,
+        rencrow_execution_guard: None,
         rencrow_tool_allowlist: None,
         rencrow_read_only: false,
         rencrow_thread_title_reasoning_effort: None,
@@ -243,6 +248,7 @@ fn new_config(model: Option<String>, arg0_paths: Arg0DispatchPaths) -> anyhow::R
         tui_alternate_screen: AltScreenMode::Auto,
         tui_status_line: None,
         tui_status_line_use_colors: true,
+        tui_rencrow_jst_timestamps: false,
         tui_terminal_title: None,
         tui_theme: None,
         tui_raw_output_mode: false,
@@ -270,6 +276,7 @@ fn new_config(model: Option<String>, arg0_paths: Arg0DispatchPaths) -> anyhow::R
         project_doc_fallback_filenames: Vec::new(),
         tool_output_token_limit: None,
         agents_enabled: true,
+        multi_agent_v1_configured: None,
         agent_max_threads: Some(6),
         agent_default_subagent_model: None,
         agent_default_subagent_reasoning_effort: None,

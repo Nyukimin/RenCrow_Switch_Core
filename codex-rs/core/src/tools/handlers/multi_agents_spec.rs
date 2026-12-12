@@ -1,3 +1,5 @@
+// Modified by RenCrow Switch Core, 2026-11-26: advertise the delegated instruction budget.
+// Modified by RenCrow Switch Core, 2026-11-25: guide parents to provide minimal child context.
 use crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES;
 use crate::agent::child_config::model_supports_multi_agent_backend;
 use codex_protocol::openai_models::ModelPreset;
@@ -14,10 +16,10 @@ use std::collections::BTreeMap;
 pub const MULTI_AGENT_V1_NAMESPACE: &str = "multi_agent_v1";
 const MULTI_AGENT_V1_NAMESPACE_DESCRIPTION: &str = "Tools for spawning and managing sub-agents.";
 
-const SPAWN_AGENT_INHERITED_MODEL_GUIDANCE: &str = "Spawned agents inherit your current model by default. Omit `model` to use that preferred default; set `model` only when an explicit override is needed.";
+const SPAWN_AGENT_MODEL_EFFORT_DEFAULT_GUIDANCE: &str = "Model and reasoning effort are resolved independently: apply the global default when configured, then the selected role default when configured, then an explicit spawn value when provided. If none applies, use the parent's effective value.";
 const SPAWN_AGENT_TYPE_OVERRIDE_DESCRIPTION_V1: &str = "Agent type override for the new agent. Omit to inherit the parent agent type with a full-history fork; otherwise, `default` is used.";
-const SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION: &str =
-    "Model override for the new agent. Omit unless an explicit override is needed.";
+const SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION: &str = "Model override for the new agent. Omit to use the configured defaults; if none applies, use the parent's effective model.";
+const SPAWN_AGENT_REASONING_EFFORT_OVERRIDE_DESCRIPTION: &str = "Reasoning effort override for the new agent. Omit to use the configured defaults; if none applies, use the parent's effective effort.";
 const MAX_REASONING_EFFORT_CHARS_IN_SPAWN_AGENT_DESCRIPTION: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -66,11 +68,45 @@ pub fn create_spawn_agent_tool_v1(options: SpawnAgentToolOptions) -> ToolSpec {
     let available_models_description = (!options.hide_agent_type_model_reasoning).then(|| {
         spawn_agent_models_description(&options.available_models, options.multi_agent_version)
     });
-    let inherited_model_guidance =
-        (!options.hide_agent_type_model_reasoning).then_some(SPAWN_AGENT_INHERITED_MODEL_GUIDANCE);
+    let model_effort_default_guidance = (!options.hide_agent_type_model_reasoning)
+        .then_some(SPAWN_AGENT_MODEL_EFFORT_DEFAULT_GUIDANCE);
     let return_value_description =
         "Returns the spawned agent id plus the user-facing nickname when available.";
     let mut properties = spawn_agent_common_properties_v1(&options.agent_type_description);
+    let mut completion_review = JsonSchema::object(
+        BTreeMap::from([
+            (
+                "unit_id".to_string(),
+                JsonSchema::string(Some(
+                    "Review completion unit id from the active completion contract.".to_string(),
+                )),
+            ),
+            (
+                "target_task_id".to_string(),
+                JsonSchema::string(Some(
+                    "Accepted task id whose current checked artifact the reviewer should inspect."
+                        .to_string(),
+                )),
+            ),
+            (
+                "target_task_revision".to_string(),
+                JsonSchema::number(Some(
+                    "Exact accepted revision of the task being reviewed.".to_string(),
+                )),
+            ),
+        ]),
+        Some(vec![
+            "unit_id".to_string(),
+            "target_task_id".to_string(),
+            "target_task_revision".to_string(),
+        ]),
+        Some(false.into()),
+    );
+    completion_review.description = Some(
+        "Optional typed host-tracked review request. Use only for a review unit in the active completion contract and a task revision with accepted host verification. The selected configured reviewer role must be read-only. Ask it to inspect the requested code and host evidence only; it must not edit files or rerun tests. This requests review; it does not itself complete or accept the unit."
+            .to_string(),
+    );
+    properties.insert("completion_review".to_string(), completion_review);
     if !options.expose_agent_type {
         properties.remove("agent_type");
     }
@@ -85,7 +121,7 @@ pub fn create_spawn_agent_tool_v1(options: SpawnAgentToolOptions) -> ToolSpec {
             name: "spawn_agent".to_string(),
             description: spawn_agent_tool_description(
                 available_models_description.as_deref(),
-                inherited_model_guidance,
+                model_effort_default_guidance,
                 return_value_description,
                 options.usage_hint_text,
             ),
@@ -104,9 +140,9 @@ pub fn create_spawn_agent_tool_v2(
     let available_models_description = options.expose_spawn_agent_model_overrides.then(|| {
         spawn_agent_models_description(&options.available_models, options.multi_agent_version)
     });
-    let inherited_model_guidance = (options.expose_spawn_agent_model_overrides
+    let model_effort_default_guidance = (options.expose_spawn_agent_model_overrides
         && !options.hide_agent_type_model_reasoning)
-        .then_some(SPAWN_AGENT_INHERITED_MODEL_GUIDANCE);
+        .then_some(SPAWN_AGENT_MODEL_EFFORT_DEFAULT_GUIDANCE);
     let mut properties = spawn_agent_common_properties_v2(&options.agent_type_description);
     if !options.expose_agent_type {
         properties.remove("agent_type");
@@ -127,7 +163,7 @@ pub fn create_spawn_agent_tool_v2(
         name: "spawn_agent".to_string(),
         description: spawn_agent_tool_description_v2(
             available_models_description.as_deref(),
-            inherited_model_guidance,
+            model_effort_default_guidance,
             options.usage_hint_text,
             description_override,
         ),
@@ -153,7 +189,7 @@ pub fn create_send_input_tool_v1() -> ToolSpec {
         (
             "message".to_string(),
             JsonSchema::string(Some(
-                "Legacy plain-text message to send to the agent. Use either message or items."
+                "Legacy plain-text message to send to the agent. Keep the complete instruction within 8000 estimated tokens including quotes and code. Reports to your parent retain their existing output contract. Use either message or items."
                     .to_string(),
             )),
         ),
@@ -193,7 +229,7 @@ pub fn create_send_message_tool() -> ToolSpec {
         (
             "message".to_string(),
             JsonSchema::string(Some(
-                "Message text to queue on the target agent.".to_string(),
+                "Message text to queue on the target agent. Instructions are limited to 8000 estimated tokens including quotes and code; shorten oversized instructions instead of splitting them across messages. Reports to your parent retain their existing output contract.".to_string(),
             ))
             .with_encrypted(),
         ),
@@ -226,7 +262,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
         (
             "message".to_string(),
             JsonSchema::string(Some(
-                "Message text to send to the target agent.".to_string(),
+                "Message text to send to the target agent. Instructions are limited to 8000 estimated tokens including quotes and code; shorten oversized instructions instead of splitting them across messages. Reports to your parent retain their existing output contract.".to_string(),
             ))
             .with_encrypted(),
         ),
@@ -583,7 +619,7 @@ fn create_collab_input_items_schema() -> JsonSchema {
     ]);
 
     JsonSchema::array(JsonSchema::object(properties, /*required*/ None, Some(false.into())), Some(
-            "Structured input items. Use this to pass explicit mentions (for example app:// connector paths)."
+            "Structured input items. Combined inline text must fit within 8000 estimated tokens including quotes and code. Use this to pass explicit mentions (for example app:// connector paths)."
                 .to_string(),
         ))
 }
@@ -593,7 +629,7 @@ fn spawn_agent_common_properties_v1(agent_type_description: &str) -> BTreeMap<St
         (
             "message".to_string(),
             JsonSchema::string(Some(
-                "Initial plain-text task for the new agent. Use either message or items."
+                "One small, self-contained task within 8000 estimated tokens including quotes and code: include only the goal, relevant inputs and paths, permissions, acceptance condition, and needed constraints. Omit unrelated history and duplicated instructions. Use source paths for additional context. Do not split the same oversized instruction across messages. Use either message or items."
                     .to_string(),
             )),
         ),
@@ -607,7 +643,7 @@ fn spawn_agent_common_properties_v1(agent_type_description: &str) -> BTreeMap<St
         (
             "fork_context".to_string(),
             JsonSchema::boolean(Some(
-                "True forks the current thread history into the new agent; false or omitted starts with only the initial prompt."
+                "False or omitted starts with only the initial prompt and avoids copying parent history. Use true only when the task requires the full history."
                     .to_string(),
             )),
         ),
@@ -620,8 +656,7 @@ fn spawn_agent_common_properties_v1(agent_type_description: &str) -> BTreeMap<St
         (
             "reasoning_effort".to_string(),
             JsonSchema::string(Some(
-                "Reasoning effort override for the new agent. Omit to inherit the parent effort."
-                    .to_string(),
+                SPAWN_AGENT_REASONING_EFFORT_OVERRIDE_DESCRIPTION.to_string(),
             )),
         ),
     ])
@@ -632,7 +667,7 @@ fn spawn_agent_common_properties_v2(agent_type_description: &str) -> BTreeMap<St
         (
             "message".to_string(),
             JsonSchema::string(Some(
-                "Initial plain-text task for the new agent.".to_string(),
+                "One small, self-contained task within 8000 estimated tokens including quotes and code: include only the goal, relevant inputs and paths, permissions, acceptance condition, and needed constraints. Omit unrelated history and duplicated instructions. Use source paths for additional context. Do not split the same oversized instruction across messages.".to_string(),
             ))
             .with_encrypted(),
         ),
@@ -645,7 +680,7 @@ fn spawn_agent_common_properties_v2(agent_type_description: &str) -> BTreeMap<St
         (
             "fork_turns".to_string(),
             JsonSchema::string(Some(
-                "Optional number of turns to fork. Defaults to `all`. Use `none`, `all`, or a positive integer string such as `3` to fork only the most recent turns."
+                "Optional number of turns to fork. Defaults to `all`. Use `none` unless history is needed; otherwise use `all` or a positive integer string such as `3` for only the most recent turns."
                     .to_string(),
             )),
         ),
@@ -658,8 +693,7 @@ fn spawn_agent_common_properties_v2(agent_type_description: &str) -> BTreeMap<St
         (
             "reasoning_effort".to_string(),
             JsonSchema::string(Some(
-                "Reasoning effort override for the new agent. Omit to inherit the parent effort."
-                    .to_string(),
+                SPAWN_AGENT_REASONING_EFFORT_OVERRIDE_DESCRIPTION.to_string(),
             )),
         ),
     ])
@@ -673,17 +707,17 @@ fn hide_spawn_agent_metadata_options(properties: &mut BTreeMap<String, JsonSchem
 
 fn spawn_agent_tool_description(
     available_models_description: Option<&str>,
-    inherited_model_guidance: Option<&str>,
+    model_effort_default_guidance: Option<&str>,
     return_value_description: &str,
     usage_hint_text: Option<String>,
 ) -> String {
     let agent_role_guidance = available_models_description.unwrap_or_default();
-    let inherited_model_guidance = inherited_model_guidance.unwrap_or_default();
+    let model_effort_default_guidance = model_effort_default_guidance.unwrap_or_default();
 
     let tool_description = format!(
         r#"
         {agent_role_guidance}
-        Spawn a sub-agent for a well-scoped task. {return_value_description} {inherited_model_guidance}"#
+        Spawn a sub-agent for a well-scoped task. {return_value_description} {model_effort_default_guidance}"#
     );
 
     if let Some(usage_hint_text) = usage_hint_text {
@@ -701,7 +735,7 @@ fn spawn_agent_tool_description(
     format!(
         r#"
         {tool_description}
-This spawn_agent tool provides you access to sub-agents that inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model. You should follow the rules and guidelines below to use this tool.
+This spawn_agent tool provides you access to sub-agents. Do not set the `model` field unless the user explicitly asks for a different model. You should follow the rules and guidelines below to use this tool.
 
 Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.
 Requests for depth, thoroughness, research, investigation, or detailed codebase analysis do not count as permission to spawn.
@@ -740,19 +774,19 @@ Requests for depth, thoroughness, research, investigation, or detailed codebase 
 
 fn spawn_agent_tool_description_v2(
     available_models_description: Option<&str>,
-    inherited_model_guidance: Option<&str>,
+    model_effort_default_guidance: Option<&str>,
     usage_hint_text: Option<String>,
     description: Option<&str>,
 ) -> String {
     let agent_role_guidance = available_models_description.unwrap_or_default();
-    let inherited_model_guidance = inherited_model_guidance.unwrap_or_default();
+    let model_effort_default_guidance = model_effort_default_guidance.unwrap_or_default();
 
     let tool_description = if let Some(description) = description {
         format!(
             r#"
         {agent_role_guidance}
         {description}
-{inherited_model_guidance}"#
+        {model_effort_default_guidance}"#
         )
     } else {
         format!(
@@ -761,7 +795,7 @@ fn spawn_agent_tool_description_v2(
         Spawns an agent to work on the specified task. If your current task is `/root/task1` and you spawn_agent with task_name "task_3" the agent will have canonical task name `/root/task1/task_3`.
 You are then able to refer to this agent as `task_3` or `/root/task1/task_3` interchangeably. However an agent `/root/task2/task_3` would only be able to communicate with this agent via its canonical name `/root/task1/task_3`.
 The spawned agent will have the same tools as you and the ability to spawn its own subagents.
-{inherited_model_guidance}
+{model_effort_default_guidance}
 It will be able to send you and other running agents messages, and its final answer will be provided to you when it finishes.
 The new agent's canonical task name will be provided to it along with the message.
 
@@ -842,7 +876,7 @@ fn spawn_agent_models_description(
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "Available model overrides (optional; inherited parent model is preferred):\n{model_descriptions}"
+        "Available model overrides (applied after global and selected role defaults):\n{model_descriptions}"
     )
 }
 

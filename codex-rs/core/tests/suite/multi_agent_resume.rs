@@ -1,3 +1,4 @@
+// Modified by RenCrow Switch Core, 2026-11-24: exercise explicit V1 activation on a cold disabled root.
 use anyhow::Result;
 use codex_core::TurnInputRequest;
 use codex_core::config::AgentRoleConfig;
@@ -5,6 +6,7 @@ use codex_features::Feature;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
@@ -47,6 +49,11 @@ const SIBLING_PROMPT: &str = "spawn a second durable worker";
 const SIBLING_TASK: &str = "inspect the release lifecycle";
 const SIBLING_FOLLOWUP_PROMPT: &str = "continue the surviving worker";
 const SIBLING_FOLLOWUP_TASK: &str = "verify the surviving worker";
+const CROSS_PROVIDER_PROMPT: &str = "spawn the OpenAI analyst";
+const CROSS_PROVIDER_TASK: &str = "inspect the provider-specific route";
+const CROSS_PROVIDER_CALL_ID: &str = "spawn-openai-analyst";
+const CROSS_PROVIDER_ANALYST_MODEL: &str = "gpt-6.1-sol";
+const LOCAL_PARENT_MODEL: &str = "gpt-5.5";
 const INTERRUPT_PROMPT: &str = "release the interrupted worker";
 const SIBLING_NAME: &str = "survivor";
 const ROLE_NAME: &str = "durable_worker";
@@ -136,6 +143,10 @@ fn configure_multi_agent_v2_with_role(
     config: &mut codex_core::config::Config,
     model_provider_base_url: &str,
 ) {
+    let loopback_openai_provider = config.model_provider.clone();
+    config
+        .model_providers
+        .insert(ROLE_MODEL_PROVIDER_ID.to_string(), loopback_openai_provider);
     config
         .features
         .enable(Feature::Collab)
@@ -151,13 +162,14 @@ fn configure_multi_agent_v2_with_role(
     std::fs::write(
         &role_path,
         format!(
-            "model = \"{ROLE_MODEL}\"\nmodel_reasoning_effort = \"high\"\ndeveloper_instructions = \"{ROLE_DEVELOPER_INSTRUCTIONS}\"\nsandbox_mode = \"read-only\"\nmodel_provider = \"mock\"\n\n[model_providers.mock]\nname = \"mock\"\nbase_url = \"{model_provider_base_url}\"\nenv_key = \"PATH\"\nwire_api = \"responses\"\n"
+            "model = \"{ROLE_MODEL}\"\nmodel_reasoning_effort = \"high\"\ndeveloper_instructions = \"{ROLE_DEVELOPER_INSTRUCTIONS}\"\nrencrow_read_only = true\nmodel_provider = \"{ROLE_MODEL_PROVIDER_ID}\"\n\n[model_providers.mock]\nname = \"mock\"\nbase_url = \"{model_provider_base_url}\"\nenv_key = \"PATH\"\nwire_api = \"responses\"\n"
         ),
     )
     .expect("write durable worker role config");
     config.agent_roles.insert(
         ROLE_NAME.to_string(),
         AgentRoleConfig {
+            enabled: None,
             description: Some("Durable worker role".to_string()),
             config_file: Some(role_path.to_path_buf()),
             nickname_candidates: None,
@@ -316,7 +328,7 @@ async fn cold_root_resume_restores_agent_identity_and_role_on_followup() -> Resu
     assert!(initial_child_request.requests().iter().any(|request| {
         request.body_contains_text(INITIAL_TASK)
             && request.body_contains_text(ROLE_DEVELOPER_INSTRUCTIONS)
-            && request.body_contains_text("<permission_profile type=\"disabled\">")
+            && request.body_contains_text("<permission_profile type=\"managed\">")
             && !request.body_contains_text(SUBAGENT_DEVELOPER_INSTRUCTIONS)
     }));
     assert_eq!(
@@ -337,7 +349,7 @@ async fn cold_root_resume_restores_agent_identity_and_role_on_followup() -> Resu
             ROLE_MODEL.to_string(),
             ROLE_MODEL_PROVIDER_ID.to_string(),
             Some(ReasoningEffort::High),
-            PermissionProfile::Disabled,
+            PermissionProfile::read_only(),
         )
     );
 
@@ -497,6 +509,7 @@ model_reasoning_effort = "high"
 developer_instructions = "{ROLE_DEVELOPER_INSTRUCTIONS}"
 model_provider = "{ROLE_MODEL_PROVIDER_ID}"
 openai_base_url = "{redirected_base_url}"
+rencrow_read_only = true
 "#
         ),
     )?;
@@ -536,7 +549,7 @@ openai_base_url = "{redirected_base_url}"
     assert!(followup_child_request.requests().iter().any(|request| {
         request.body_contains_text(FOLLOWUP_TASK)
             && request.body_contains_text(ROLE_DEVELOPER_INSTRUCTIONS)
-            && request.body_contains_text("<permission_profile type=\"disabled\">")
+            && request.body_contains_text("<permission_profile type=\"managed\">")
             && !request.body_contains_text(SUBAGENT_DEVELOPER_INSTRUCTIONS)
     }));
     // The worker is loaded again, while its alphabetically earlier sibling remains unloaded.
@@ -731,5 +744,232 @@ openai_base_url = "{redirected_base_url}"
         "a changed role must not redirect resumed model requests",
     );
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_registered_provider_role_uses_its_own_manager_and_endpoint() -> Result<()> {
+    let local_parent_server = start_mock_server().await;
+    let openai_server = start_mock_server().await;
+    let local_parent_base_url = format!("{}/v1", local_parent_server.uri());
+    let openai_base_url = format!("{}/v1", openai_server.uri());
+    mount_sse_once(
+        &local_parent_server,
+        sse(vec![
+            ev_response_created("disabled-root-response"),
+            ev_assistant_message("disabled-root-message", "disabled root saved"),
+            ev_completed("disabled-root-response"),
+        ]),
+    )
+    .await;
+    let mut initial_builder = test_codex()
+        .with_model(LOCAL_PARENT_MODEL)
+        .with_pre_build_hook(|home| {
+            std::fs::write(
+                home.join("config.toml"),
+                "[agents]\nenabled = false\n[features]\nmulti_agent = false\n",
+            )
+            .expect("write disabled root config");
+        });
+    let initial = initial_builder.build(&local_parent_server).await?;
+    initial.submit_turn("Save this disabled root.").await?;
+    assert_eq!(
+        initial.codex.multi_agent_version(),
+        Some(MultiAgentVersion::Disabled)
+    );
+    let spawn_args = json!({
+        "message": CROSS_PROVIDER_TASK,
+        "agent_type": "analyst",
+    })
+    .to_string();
+    let parent_spawn = mount_sse_once_match(
+        &local_parent_server,
+        |request: &wiremock::Request| {
+            request_has_model(request, LOCAL_PARENT_MODEL)
+                && body_contains(request, CROSS_PROVIDER_PROMPT)
+        },
+        sse(vec![
+            ev_response_created("cross-provider-parent-spawn"),
+            ev_function_call_with_namespace(
+                CROSS_PROVIDER_CALL_ID,
+                "multi_agent_v1",
+                "spawn_agent",
+                &spawn_args,
+            ),
+            ev_completed("cross-provider-parent-spawn"),
+        ]),
+    )
+    .await;
+    let parent_followup = mount_sse_once_match(
+        &local_parent_server,
+        |request: &wiremock::Request| {
+            request_has_model(request, LOCAL_PARENT_MODEL)
+                && body_contains(request, CROSS_PROVIDER_CALL_ID)
+        },
+        sse(vec![
+            ev_response_created("cross-provider-parent-followup"),
+            ev_assistant_message("cross-provider-parent-message", "analyst completed"),
+            ev_completed("cross-provider-parent-followup"),
+        ]),
+    )
+    .await;
+    let analyst_response = mount_sse_once_match(
+        &openai_server,
+        |request: &wiremock::Request| {
+            request_has_model(request, CROSS_PROVIDER_ANALYST_MODEL)
+                && request_has_input_type(request, "message")
+                && body_contains(request, CROSS_PROVIDER_TASK)
+        },
+        sse(vec![
+            ev_response_created("cross-provider-analyst-response"),
+            ev_assistant_message("cross-provider-analyst-message", "provider route verified"),
+            ev_completed("cross-provider-analyst-response"),
+        ]),
+    )
+    .await;
+
+    let mut local_catalog = codex_models_manager::bundled_models_response()?;
+    let local_parent_model = local_catalog
+        .models
+        .iter()
+        .find(|model| model.slug == LOCAL_PARENT_MODEL)
+        .expect("local parent model should exist in bundled metadata")
+        .clone();
+    local_catalog.models = vec![local_parent_model];
+    let mut builder = test_codex()
+        .with_model(LOCAL_PARENT_MODEL)
+        .with_pre_build_hook(|home| {
+            std::fs::write(home.join("config.toml"), "[features]\nmulti_agent = true\n")
+                .expect("write explicit V1 resume config");
+        })
+        .with_config(move |config| {
+            config.features.enable(Feature::Collab).unwrap();
+            config.features.disable(Feature::MultiAgentV2).unwrap();
+
+            let mut local_provider = config.model_provider.clone();
+            local_provider.base_url = Some(local_parent_base_url);
+            config.model_provider_id = "rencrow".to_string();
+            config.model_provider = local_provider.clone();
+            config
+                .model_providers
+                .insert("rencrow".to_string(), local_provider);
+
+            let mut openai_provider = config.model_providers["openai"].clone();
+            openai_provider.base_url = Some(openai_base_url);
+            openai_provider.supports_websockets = false;
+            config
+                .model_providers
+                .insert("openai".to_string(), openai_provider);
+            config.model_catalog = Some(local_catalog);
+
+            let role_path = config.codex_home.join("openai-analyst.toml");
+            std::fs::write(
+                &role_path,
+                format!(
+                    "model = \"{CROSS_PROVIDER_ANALYST_MODEL}\"\nmodel_provider = \"openai\"\nmodel_reasoning_effort = \"high\"\nrencrow_read_only = true\n\n[rencrow_execution_guard]\ntask_kind = \"read_only\"\n"
+                ),
+            )
+            .expect("write analyst role config");
+            config.agent_roles.insert(
+                "analyst".to_string(),
+                AgentRoleConfig {
+                    enabled: None,
+                    description: Some("Registered OpenAI analyst".to_string()),
+                    config_file: Some(role_path.to_path_buf()),
+                    nickname_candidates: None,
+                },
+            );
+        });
+    let fixture = builder.restart(&local_parent_server, &initial).await?;
+    assert_eq!(
+        fixture.session_configured.thread_id,
+        initial.session_configured.thread_id
+    );
+    assert_eq!(fixture.config.multi_agent_v1_configured, Some(true));
+    assert_eq!(
+        fixture.codex.multi_agent_version(),
+        Some(MultiAgentVersion::V1),
+        "explicit V1 config must override the disabled version persisted by this root"
+    );
+    fixture.submit_turn(CROSS_PROVIDER_PROMPT).await?;
+
+    let parent_spawn_request = parent_spawn.single_request();
+    let parent_followup_request = parent_followup.single_request();
+    assert_eq!(
+        parent_spawn_request.body_json()["model"],
+        LOCAL_PARENT_MODEL
+    );
+    assert_eq!(
+        parent_followup_request.body_json()["model"],
+        LOCAL_PARENT_MODEL
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while analyst_response.requests().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the spawned analyst's Responses API request");
+
+    let analyst_request = analyst_response.single_request();
+    assert!(
+        analyst_request
+            .message_input_texts("user")
+            .iter()
+            .any(|message| message == CROSS_PROVIDER_TASK)
+    );
+    assert_eq!(
+        analyst_request.body_json()["model"],
+        CROSS_PROVIDER_ANALYST_MODEL
+    );
+    assert_eq!(analyst_request.body_json()["reasoning"]["effort"], "high");
+    assert!(analyst_request.body_contains_text("<permission_profile type=\"managed\">"));
+
+    let root_thread_id = fixture.session_configured.thread_id;
+    let child_thread_id = fixture
+        .thread_manager
+        .list_thread_ids()
+        .await
+        .into_iter()
+        .find(|thread_id| *thread_id != root_thread_id)
+        .expect("analyst child thread should be registered");
+    let child_thread = fixture.thread_manager.get_thread(child_thread_id).await?;
+    wait_for_event(child_thread.as_ref(), |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let child_config = child_thread.config_snapshot().await;
+    assert_eq!(child_config.model_provider_id, "openai");
+    assert_eq!(child_config.model, CROSS_PROVIDER_ANALYST_MODEL);
+    assert_eq!(child_config.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(
+        child_config.permission_profile,
+        PermissionProfile::read_only()
+    );
+
+    assert!(
+        local_parent_server
+            .received_requests()
+            .await
+            .expect("local parent mock should record requests")
+            .iter()
+            .all(|request| request_has_model(request, LOCAL_PARENT_MODEL))
+    );
+    let analyst_dispatches = openai_server
+        .received_requests()
+        .await
+        .expect("OpenAI mock should record requests")
+        .into_iter()
+        .filter(|request| {
+            request_has_model(request, CROSS_PROVIDER_ANALYST_MODEL)
+                && request_has_input_type(request, "message")
+                && body_contains(request, CROSS_PROVIDER_TASK)
+        })
+        .count();
+    assert_eq!(
+        analyst_dispatches, 1,
+        "analyst task must dispatch exactly once"
+    );
     Ok(())
 }

@@ -6,12 +6,16 @@ use super::handle_non_tool_response_item;
 use super::handle_output_item_done;
 use super::last_assistant_message_from_item;
 use super::response_item_may_include_external_context;
+use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
 use crate::session::tests::tool_registry_for_test_step;
 use crate::session::turn_context::TurnContext;
+use crate::state::TaskKind;
+use crate::tasks::SessionTask;
+use crate::tasks::SessionTaskResult;
 use crate::tools::ToolRouter;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::turn_diff_tracker::TurnDiffTracker;
@@ -34,6 +38,29 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+struct HeldOutputItemTask;
+
+impl SessionTask for HeldOutputItemTask {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "stream_events_utils_tests.held_output_item_task"
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        _session: Arc<Session>,
+        _ctx: Arc<TurnContext>,
+        _input: Vec<TurnInput>,
+        cancellation_token: CancellationToken,
+    ) -> SessionTaskResult {
+        cancellation_token.cancelled().await;
+        Ok(None)
+    }
+}
 
 fn assistant_output_text(text: &str) -> ResponseItem {
     assistant_output_text_with_phase(text, /*phase*/ None)
@@ -286,7 +313,14 @@ async fn handle_non_tool_response_item_runs_turn_item_contributors_only_when_req
 }
 
 fn output_context(session: Arc<Session>, turn_context: Arc<TurnContext>) -> HandleOutputCtx {
-    let step_context = StepContext::for_test(Arc::clone(&turn_context));
+    output_context_with_step(session, StepContext::for_test(Arc::clone(&turn_context)))
+}
+
+fn output_context_with_step(
+    session: Arc<Session>,
+    step_context: Arc<StepContext>,
+) -> HandleOutputCtx {
+    let turn_id = step_context.turn.sub_id.clone();
     let (registry, hosted_specs) = tool_registry_for_test_step(step_context.as_ref());
     let router = Arc::new(ToolRouter::from_registry(
         step_context.turn.as_ref(),
@@ -302,10 +336,43 @@ fn output_context(session: Arc<Session>, turn_context: Arc<TurnContext>) -> Hand
     HandleOutputCtx {
         sess: session,
         step_context,
-        turn_store: Arc::new(ExtensionData::new(turn_context.sub_id.clone())),
+        turn_store: Arc::new(ExtensionData::new(turn_id)),
         tool_runtime,
         cancellation_token: CancellationToken::new(),
+        response_terminal_state: super::ResponseTerminalState::Confirmed,
     }
+}
+
+#[tokio::test]
+async fn capped_response_tool_call_stays_passive_while_terminal_is_pending() {
+    let (session, turn_context, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| config.update_plan_enabled = true,
+    )
+    .await;
+    let mut step_context = StepContext::for_test(Arc::clone(&turn_context));
+    let step_context_mut = Arc::get_mut(&mut step_context).expect("unique test step context");
+    let settings = Arc::make_mut(&mut step_context_mut.settings);
+    Arc::make_mut(&mut settings.model_info).max_output_tokens = Some(32_768);
+    let mut ctx = output_context_with_step(Arc::clone(&session), step_context);
+    ctx.response_terminal_state = super::ResponseTerminalState::Pending;
+    let call: ResponseItem = serde_json::from_value(json!({
+        "type": "function_call",
+        "call_id": "call-pending",
+        "name": "update_plan",
+        "arguments": serde_json::to_string(&json!({
+            "plan": [{"step": "hold", "status": "in_progress"}]
+        }))
+        .expect("serialize arguments")
+    }))
+    .expect("function call item");
+
+    let pending = handle_output_item_done(&mut ctx, call.clone(), None)
+        .await
+        .expect("pending call should be held as passive data");
+    assert_eq!(pending.deferred_tool_call, Some(call.clone()));
+    assert!(pending.tool_future.is_none());
 }
 
 #[tokio::test]
@@ -341,7 +408,10 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
         },
     )
     .await;
-    let mut ctx = output_context(Arc::clone(&session), turn_context);
+    session
+        .start_task(Arc::clone(&turn_context), Vec::new(), HeldOutputItemTask)
+        .await;
+    let mut ctx = output_context(Arc::clone(&session), Arc::clone(&turn_context));
     let mut pending = Vec::new();
     for step in ["read", "write"] {
         let arguments = json!({"plan": [{"step": step, "status": "in_progress"}]});
@@ -445,6 +515,9 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
         .await
         .expect("plan result after capture re-enabled");
     assert!(result.item.executed_tool_call_metadata().is_none());
+    session
+        .abort_all_tasks(codex_protocol::protocol::TurnAbortReason::Interrupted)
+        .await;
 }
 
 #[tokio::test]

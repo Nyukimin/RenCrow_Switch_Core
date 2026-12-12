@@ -1,3 +1,5 @@
+// Modified by RenCrow Switch Core, 2026-11-17.
+
 use super::AuthRequestTelemetryContext;
 use super::ModelClient;
 use super::PendingUnauthorizedRetry;
@@ -203,6 +205,7 @@ async fn workspace_routed_http_rejects_redirects_without_a_routing_header() {
         setup.api_provider.base_url = origin.uri();
         let transport = client
             .build_api_transport(&setup.api_provider, "/responses", setup.redirect_policy)
+            .await
             .unwrap();
         let request = setup
             .api_provider
@@ -535,6 +538,7 @@ fn responses_request_limits_internal_metadata_to_resolved_first_party_https_endp
         for responses_lite in [false, true] {
             let mut model = test_model_info();
             model.use_responses_lite = responses_lite;
+            model.max_output_tokens = Some(32_768);
             let request = client.build_responses_request(
                 &prompt,
                 &model,
@@ -544,6 +548,13 @@ fn responses_request_limits_internal_metadata_to_resolved_first_party_https_endp
                 &responses_metadata,
                 include_internal,
             )?;
+            assert_eq!(request.max_output_tokens, Some(32_768));
+            let mut different_output_cap = request.clone();
+            different_output_cap.max_output_tokens = Some(16_384);
+            assert!(!super::responses_request_properties_match(
+                &request,
+                &different_output_cap,
+            ));
             assert_eq!(
                 request.input.last(),
                 Some(if allowed {
@@ -1334,6 +1345,7 @@ async fn dropped_response_stream_traces_cancelled_partial_output() -> anyhow::Re
         test_session_telemetry(),
         attempt,
         test_model_provider(),
+        /*request_monitor*/ None,
     );
 
     let observed = stream
@@ -1385,6 +1397,7 @@ async fn response_stream_records_last_model_feedback_ids() {
         test_session_telemetry(),
         InferenceTraceAttempt::disabled(),
         test_model_provider(),
+        /*request_monitor*/ None,
     );
 
     while stream.next().await.is_some() {}
@@ -1606,6 +1619,7 @@ async fn dropped_backpressured_response_stream_traces_cancelled_partial_output()
         test_session_telemetry(),
         attempt,
         test_model_provider(),
+        /*request_monitor*/ None,
     );
 
     // Fill the mapper channel with non-terminal events, then yield one output

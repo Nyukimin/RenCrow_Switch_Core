@@ -1,20 +1,26 @@
 use super::*;
+use crate::agent::control::monitor::ChildMonitorReport;
 use crate::agent::status::is_final;
 use crate::session::session::Session;
 use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v1;
+use codex_features::Feature;
 use codex_protocol::error::CodexErrorDetails;
 use codex_tools::ToolSpec;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch::Receiver;
 use tokio::time::Instant;
 
-use tokio::time::timeout_at;
+use crate::session::InputQueueActivity;
+use crate::state::TurnState;
+use tokio::sync::Mutex;
+use tokio::time::sleep_until;
 
 #[derive(Default)]
 pub(crate) struct Handler {
@@ -66,6 +72,10 @@ impl Handler {
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
         let receiver_thread_ids = parse_agent_id_targets(args.targets)?;
+        session.enforce_due_completion_review_deadlines().await;
+        let mut review_deadline_escalations = session
+            .completion_review_deadline_escalations(&receiver_thread_ids)
+            .await;
         let mut receiver_agents = Vec::with_capacity(receiver_thread_ids.len());
         let mut target_by_thread_id = HashMap::with_capacity(receiver_thread_ids.len());
         for receiver_thread_id in &receiver_thread_ids {
@@ -117,19 +127,44 @@ impl Handler {
             )
             .await;
 
+        let turn_state = session
+            .input_queue
+            .turn_state_for_sub_id(&session.active_turn, &turn.sub_id)
+            .await;
+        let (activity_rx, _) = session
+            .input_queue
+            .subscribe_activity(turn_state.as_deref())
+            .await;
+
         let mut status_rxs = Vec::with_capacity(receiver_thread_ids.len());
-        let mut initial_final_statuses = Vec::new();
+        let mut initial_final_statuses: Vec<(ThreadId, Option<String>, AgentStatus)> = Vec::new();
+        let mut escalated_running_generation = false;
         for id in &receiver_thread_ids {
             match session.services.agent_control.subscribe_status(*id).await {
                 Ok(rx) => {
-                    let status = rx.borrow().clone();
+                    let (turn_id, status) = session
+                        .services
+                        .agent_control
+                        .get_agent_status_generation(*id)
+                        .await
+                        .unwrap_or_else(|_| (None, rx.borrow().clone()));
                     if is_final(&status) {
-                        initial_final_statuses.push((*id, status));
+                        initial_final_statuses.push((*id, turn_id, status));
+                    } else if review_deadline_escalations.get(id).is_some_and(
+                        |(reviewer_turn_id, _)| {
+                            turn_id.as_deref() == Some(reviewer_turn_id.as_str())
+                        },
+                    ) {
+                        // The host persisted an escalation for this same running generation.
+                        // Return it to the caller instead of entering another unbounded wait.
+                        escalated_running_generation = true;
+                        continue;
+                    } else {
+                        status_rxs.push((*id, rx));
                     }
-                    status_rxs.push((*id, rx));
                 }
                 Err(err) if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) => {
-                    initial_final_statuses.push((*id, AgentStatus::NotFound));
+                    initial_final_statuses.push((*id, None, AgentStatus::NotFound));
                 }
                 Err(err) => {
                     let mut statuses = HashMap::with_capacity(1);
@@ -156,44 +191,125 @@ impl Handler {
             }
         }
 
-        let statuses = if !initial_final_statuses.is_empty() {
-            initial_final_statuses
+        let pending_activity = session
+            .input_queue
+            .subscribe_activity(turn_state.as_deref())
+            .await
+            .1;
+
+        let (statuses, steered) = if pending_activity == Some(InputQueueActivity::Steer) {
+            (Vec::new(), true)
+        } else if !initial_final_statuses.is_empty() {
+            (initial_final_statuses, false)
         } else {
-            let mut futures = FuturesUnordered::new();
+            let futures = FuturesUnordered::new();
             for (id, rx) in status_rxs.into_iter() {
                 let session = session.clone();
                 futures.push(wait_for_final_status(session, id, rx));
             }
-            let mut results = Vec::new();
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-            loop {
-                match timeout_at(deadline, futures.next()).await {
-                    Ok(Some(Some(result))) => {
-                        results.push(result);
-                        break;
+            let requested_deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            let deadline = session
+                .next_completion_review_deadline(&receiver_thread_ids)
+                .await
+                .map(|deadline_ms| {
+                    let remaining_ms = deadline_ms
+                        .saturating_sub(chrono::Utc::now().timestamp_millis())
+                        .max(0) as u64;
+                    Instant::now() + Duration::from_millis(remaining_ms)
+                })
+                .map_or(requested_deadline, |review_deadline| {
+                    requested_deadline.min(review_deadline)
+                });
+            match wait_for_statuses_or_steer(
+                Arc::clone(&session),
+                futures,
+                activity_rx,
+                turn_state,
+                pending_activity,
+                deadline,
+            )
+            .await
+            {
+                WaitStatusesOutcome::Completed(results) => (results, false),
+                WaitStatusesOutcome::Steered => (Vec::new(), true),
+                WaitStatusesOutcome::TimedOut => {
+                    session.enforce_due_completion_review_deadlines().await;
+                    review_deadline_escalations = session
+                        .completion_review_deadline_escalations(&receiver_thread_ids)
+                        .await;
+                    let mut final_statuses = Vec::new();
+                    escalated_running_generation = false;
+                    for id in &receiver_thread_ids {
+                        if let Ok((turn_id, status)) = session
+                            .services
+                            .agent_control
+                            .get_agent_status_generation(*id)
+                            .await
+                        {
+                            if is_final(&status) {
+                                final_statuses.push((*id, turn_id, status));
+                            } else if review_deadline_escalations.get(id).is_some_and(
+                                |(reviewer_turn_id, _)| {
+                                    turn_id.as_deref() == Some(reviewer_turn_id.as_str())
+                                },
+                            ) {
+                                escalated_running_generation = true;
+                            }
+                        }
                     }
-                    Ok(Some(None)) => continue,
-                    Ok(None) | Err(_) => break,
+                    (final_statuses, false)
                 }
             }
-            if !results.is_empty() {
-                loop {
-                    match futures.next().now_or_never() {
-                        Some(Some(Some(result))) => results.push(result),
-                        Some(Some(None)) => continue,
-                        Some(None) | None => break,
-                    }
-                }
-            }
-            results
         };
 
-        let timed_out = statuses.is_empty();
-        let statuses_by_id = statuses.clone().into_iter().collect::<HashMap<_, _>>();
+        session
+            .collect_completion_review_results(&call_id, &statuses)
+            .await;
+        if turn.config.features.enabled(Feature::RencrowChildMonitor) {
+            for (child, child_turn, status) in &statuses {
+                if let Some(child_turn) = child_turn
+                    && matches!(status, AgentStatus::Completed(_) | AgentStatus::Errored(_))
+                {
+                    session
+                        .services
+                        .agent_control
+                        .mark_child_result_collected(
+                            *child,
+                            child_turn,
+                            crate::turn_timing::now_unix_timestamp_ms(),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        let timed_out = statuses.is_empty() && !steered;
+        let statuses_by_id = statuses
+            .iter()
+            .map(|(thread_id, _, status)| (*thread_id, status.clone()))
+            .collect::<HashMap<_, _>>();
+        let child_monitor = if turn.config.features.enabled(Feature::RencrowChildMonitor) {
+            let children = receiver_thread_ids
+                .iter()
+                .map(|id| (*id, target_by_thread_id[id].clone()))
+                .collect::<Vec<_>>();
+            let mut report = session
+                .services
+                .agent_control
+                .child_monitor_report(&children)
+                .await;
+            session
+                .project_child_work_deadlines(&mut report, &children)
+                .await;
+            Some(report)
+        } else {
+            None
+        };
         let result = WaitAgentResult {
+            child_monitor,
             status: statuses
                 .into_iter()
-                .filter_map(|(thread_id, status)| {
+                .filter_map(|(thread_id, _, status)| {
                     target_by_thread_id
                         .get(&thread_id)
                         .cloned()
@@ -201,6 +317,13 @@ impl Handler {
                 })
                 .collect(),
             timed_out,
+            message: if steered {
+                Some("Wait interrupted by pending parent input. No child completion was observed; child execution is unchanged.".to_string())
+            } else if statuses_by_id.is_empty() && escalated_running_generation {
+                Some("A host-owned completion reviewer deadline expired. Cancellation was withheld because active tool or job state could not be proven safe; the host escalation is persisted. This reviewer generation will not be waited on or resubmitted again automatically.".to_string())
+            } else {
+                None
+            },
         };
 
         session
@@ -284,6 +407,10 @@ struct WaitArgs {
 pub(crate) struct WaitAgentResult {
     pub(crate) status: HashMap<String, AgentStatus>,
     pub(crate) timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) child_monitor: Option<ChildMonitorReport>,
 }
 
 impl ToolOutput for WaitAgentResult {
@@ -308,20 +435,113 @@ async fn wait_for_final_status(
     session: Arc<Session>,
     thread_id: ThreadId,
     mut status_rx: Receiver<AgentStatus>,
-) -> Option<(ThreadId, AgentStatus)> {
-    let mut status = status_rx.borrow().clone();
-    if is_final(&status) {
-        return Some((thread_id, status));
+) -> Option<(ThreadId, Option<String>, AgentStatus)> {
+    let mut sample = session
+        .services
+        .agent_control
+        .get_agent_status_generation(thread_id)
+        .await
+        .ok();
+    if let Some((turn_id, status)) = sample.take()
+        && is_final(&status)
+    {
+        return Some((thread_id, turn_id, status));
     }
 
     loop {
         if status_rx.changed().await.is_err() {
-            let latest = session.services.agent_control.get_status(thread_id).await;
-            return is_final(&latest).then_some((thread_id, latest));
+            let (turn_id, status) = session
+                .services
+                .agent_control
+                .get_agent_status_generation(thread_id)
+                .await
+                .ok()?;
+            return is_final(&status).then_some((thread_id, turn_id, status));
         }
-        status = status_rx.borrow().clone();
-        if is_final(&status) {
-            return Some((thread_id, status));
+        if let Ok((turn_id, status)) = session
+            .services
+            .agent_control
+            .get_agent_status_generation(thread_id)
+            .await
+            && is_final(&status)
+        {
+            return Some((thread_id, turn_id, status));
         }
     }
+}
+
+enum WaitStatusesOutcome {
+    Completed(Vec<(ThreadId, Option<String>, AgentStatus)>),
+    Steered,
+    TimedOut,
+}
+
+async fn wait_for_statuses_or_steer<F>(
+    session: Arc<Session>,
+    mut futures: FuturesUnordered<F>,
+    mut activity_rx: Receiver<InputQueueActivity>,
+    turn_state: Option<Arc<Mutex<TurnState>>>,
+    pending_activity: Option<InputQueueActivity>,
+    deadline: Instant,
+) -> WaitStatusesOutcome
+where
+    F: Future<Output = Option<(ThreadId, Option<String>, AgentStatus)>>,
+{
+    if pending_activity == Some(InputQueueActivity::Steer) {
+        return WaitStatusesOutcome::Steered;
+    }
+
+    let mut results = Vec::new();
+    let timer = sleep_until(deadline);
+    tokio::pin!(timer);
+    loop {
+        tokio::select! {
+            changed = activity_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                activity_rx.borrow_and_update();
+                let pending_activity = session
+                    .input_queue
+                    .subscribe_activity(turn_state.as_deref())
+                    .await
+                    .1;
+                if pending_activity == Some(InputQueueActivity::Steer) {
+                    return WaitStatusesOutcome::Steered;
+                }
+            }
+            status = futures.next() => match status {
+                Some(Some(status)) => {
+                    results.push(status);
+                    break;
+                }
+                Some(None) => continue,
+                None => break,
+            },
+            () = &mut timer => break,
+        }
+    }
+
+    if !results.is_empty() {
+        loop {
+            match futures.next().now_or_never() {
+                Some(Some(Some(result))) => results.push(result),
+                Some(Some(None)) => continue,
+                Some(None) | None => break,
+            }
+        }
+    }
+
+    let pending_activity = session
+        .input_queue
+        .subscribe_activity(turn_state.as_deref())
+        .await
+        .1;
+    if pending_activity == Some(InputQueueActivity::Steer) {
+        return WaitStatusesOutcome::Steered;
+    }
+    if !results.is_empty() {
+        return WaitStatusesOutcome::Completed(results);
+    }
+    WaitStatusesOutcome::TimedOut
 }

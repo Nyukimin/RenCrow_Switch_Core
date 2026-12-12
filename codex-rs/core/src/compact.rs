@@ -15,6 +15,7 @@ use crate::hook_runtime::run_post_compact_hooks;
 use crate::hook_runtime::run_pre_compact_hooks;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CompactionTurnMetadata;
+use crate::responses_retry::is_non_retryable_response_outcome;
 use crate::session::RequestEffortUsage;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -220,6 +221,24 @@ async fn run_compact_task_inner(
         phase,
     )
     .await;
+    // Save summary/next work and original host facts before any PreCompact hook runs.
+    let parent_handoff = if turn_context.config.rencrow_compaction {
+        match crate::session::completion_persistence::parent_handoff::runtime::prepare(
+            &sess,
+            &turn_context,
+            phase,
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(%error, "parent handoff preparation unavailable; compaction retains its normal contract");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let pre_compact_outcome = run_pre_compact_hooks(&sess, &turn_context, trigger).await;
     match pre_compact_outcome {
         PreCompactHookOutcome::Continue => {}
@@ -242,6 +261,7 @@ async fn run_compact_task_inner(
         input,
         initial_context_injection,
         compaction_metadata,
+        parent_handoff.as_ref(),
     )
     .await;
     let status = compaction_status_from_result(&result);
@@ -291,6 +311,9 @@ async fn run_compact_task_inner_impl(
     input: Vec<UserInput>,
     initial_context_injection: InitialContextInjection,
     compaction_metadata: CompactionTurnMetadata,
+    parent_handoff: Option<
+        &crate::session::completion_persistence::parent_handoff::runtime::PreparedHandoff,
+    >,
 ) -> CodexResult<String> {
     if turn_context.config.rencrow_compaction {
         return rencrow::run(
@@ -298,6 +321,7 @@ async fn run_compact_task_inner_impl(
             turn_context,
             initial_context_injection,
             compaction_metadata,
+            parent_handoff,
         )
         .await;
     }
@@ -357,6 +381,9 @@ async fn run_compact_task_inner_impl(
                 return Err(err);
             }
             Err(e) if matches!(e.details(), CodexErrorDetails::SessionBudgetExceeded) => {
+                return Err(e);
+            }
+            Err(e) if is_non_retryable_response_outcome(e.details()) => {
                 return Err(e);
             }
             Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
@@ -810,6 +837,11 @@ fn build_compacted_history_with_limit(
 
 #[path = "compact_rencrow.rs"]
 mod rencrow;
+pub use rencrow::CommittedTaskCheckpointInfo;
+pub(crate) use rencrow::attach_task_boundary_metadata;
+pub use rencrow::inspect_committed_task_checkpoint_window;
+pub(crate) use rencrow::latest_task_state_in_history;
+pub(crate) use rencrow::task_boundary_work_indices;
 
 struct CompactionResponse {
     response_id: String,
@@ -831,7 +863,10 @@ async fn drain_to_completed(
         None
     };
     // Opt-in owner tracing also captures rejected staged proposals for diagnosis.
-    let inference_trace = if turn_context.config.rencrow_compaction {
+    let receipt_context = sess
+        .common_harness_inference_receipt_context(turn_context, &turn_context.initial_settings)
+        .await;
+    let inference_trace = if turn_context.config.rencrow_compaction || receipt_context.is_some() {
         sess.services.rollout_thread_trace.inference_trace_context(
             turn_context.sub_id.as_str(),
             turn_context.model_info().slug.as_str(),
@@ -839,6 +874,10 @@ async fn drain_to_completed(
         )
     } else {
         InferenceTraceContext::disabled()
+    };
+    let inference_trace = match receipt_context {
+        Some(context) => inference_trace.with_model_settings_receipt_context(&context),
+        None => inference_trace,
     };
     let mut stream = client_session
         .stream(

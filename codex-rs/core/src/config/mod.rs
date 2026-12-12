@@ -1,3 +1,4 @@
+// Modified by RenCrow Switch Core, 2026-11-24: explicit V1 configuration takes precedence over saved mode.
 // Modified by RenCrow Switch Core, 2026-09-22: validated compaction configuration; 2026-09-28: role tool allowlist.
 use crate::config::edit::ConfigEdit;
 use crate::config::edit::ConfigEditsBuilder;
@@ -728,6 +729,18 @@ pub struct Config {
     /// Select the fork-owned local compaction pipeline.
     pub rencrow_compaction: bool,
 
+    /// Opt-in parent continuation from host-verified completion state.
+    pub rencrow_autonomous_completion: bool,
+
+    /// Opt-in pre-compaction capsule directory; never grants migration authority to models.
+    pub rencrow_parent_handoff_dir: Option<AbsolutePathBuf>,
+
+    /// Host-selected capsule for exactly one new parent thread.
+    pub rencrow_parent_handoff_file: Option<AbsolutePathBuf>,
+
+    /// Native, opt-in execution progress limits.
+    pub rencrow_execution_guard: Option<codex_config::RencrowExecutionGuard>,
+
     /// Tools shown to the model and accepted when called; `None` keeps every tool
     /// (ROLE_TOOL_POLICY.md).
     pub rencrow_tool_allowlist: Option<Vec<String>>,
@@ -811,6 +824,9 @@ pub struct Config {
 
     /// Whether to color status line items with colors from the active syntax theme.
     pub tui_status_line_use_colors: bool,
+
+    /// Show RenCrow's fixed-JST activity timestamp in the TUI footer.
+    pub tui_rencrow_jst_timestamps: bool,
 
     /// Ordered list of terminal title item identifiers for the TUI.
     ///
@@ -914,6 +930,9 @@ pub struct Config {
 
     /// Whether multi-agent tools are enabled through `[agents]`.
     pub agents_enabled: bool,
+
+    /// Explicit `features.multi_agent` selection; omission preserves a saved thread's mode.
+    pub multi_agent_v1_configured: Option<bool>,
 
     /// User-configured maximum number of spawned agent threads per session.
     pub agent_max_threads: Option<usize>,
@@ -1571,7 +1590,13 @@ impl Config {
         } else if !self.agents_enabled {
             Some(MultiAgentVersion::Disabled)
         } else {
-            None
+            self.multi_agent_v1_configured.map(|enabled| {
+                if enabled && self.features.enabled(Feature::Collab) {
+                    MultiAgentVersion::V1
+                } else {
+                    MultiAgentVersion::Disabled
+                }
+            })
         }
     }
 
@@ -3827,6 +3852,10 @@ impl Config {
             .as_ref()
             .and_then(|agents| agents.enabled)
             .unwrap_or(true);
+        let multi_agent_v1_configured = cfg
+            .features
+            .as_ref()
+            .and_then(|features| features.entries().get(Feature::Collab.key()).copied());
         let agent_max_threads = cfg
             .agents
             .as_ref()
@@ -4254,6 +4283,10 @@ impl Config {
             developer_instructions,
             compact_prompt,
             rencrow_compaction: cfg.rencrow_compaction.unwrap_or(false),
+            rencrow_autonomous_completion: cfg.rencrow_autonomous_completion.unwrap_or(false),
+            rencrow_parent_handoff_dir: cfg.rencrow_parent_handoff_dir,
+            rencrow_parent_handoff_file: cfg.rencrow_parent_handoff_file,
+            rencrow_execution_guard: cfg.rencrow_execution_guard,
             rencrow_tool_allowlist: cfg.rencrow_tool_allowlist,
             // Only an agent role file narrows the sandbox; a top-level value is ignored.
             rencrow_read_only: false,
@@ -4307,6 +4340,7 @@ impl Config {
                 .collect(),
             tool_output_token_limit: cfg.tool_output_token_limit,
             agents_enabled,
+            multi_agent_v1_configured,
             agent_max_threads,
             agent_default_subagent_model,
             agent_default_subagent_reasoning_effort,
@@ -4468,6 +4502,10 @@ impl Config {
                 .as_ref()
                 .map(|t| t.status_line_use_colors)
                 .unwrap_or(true),
+            tui_rencrow_jst_timestamps: cfg
+                .tui
+                .as_ref()
+                .is_some_and(|tui| tui.rencrow_tui_jst_timestamps),
             tui_terminal_title: cfg.tui.as_ref().and_then(|t| t.terminal_title.clone()),
             tui_theme: cfg.tui.as_ref().and_then(|t| t.theme.clone()),
             tui_pet: cfg.tui.as_ref().and_then(|t| t.pet.clone()),

@@ -1,3 +1,4 @@
+// Modified by RenCrow Switch Core, 2026-11-16.
 mod compact;
 mod lifecycle;
 mod regular;
@@ -318,7 +319,14 @@ impl Session {
             debug_assert!(turn.task.is_none());
             Arc::clone(&turn.turn_state)
         };
-        turn_state.lock().await.token_usage_at_turn_start = token_usage_at_turn_start.clone();
+        let inherited_guard = self.take_parent_handoff_guard().await;
+        {
+            let mut state = turn_state.lock().await;
+            state.token_usage_at_turn_start = token_usage_at_turn_start.clone();
+            if let Some(guard) = inherited_guard {
+                state.rencrow_execution_guard = guard;
+            }
+        }
         self.input_queue
             .extend_pending_input_for_turn_state(turn_state.as_ref(), pending_items)
             .await;
@@ -533,6 +541,9 @@ impl Session {
     }
 
     pub async fn abort_all_tasks(self: &Arc<Self>, reason: TurnAbortReason) {
+        if reason == TurnAbortReason::Interrupted {
+            self.pause_autonomous_completion().await;
+        }
         let mut aborted_turn = false;
         let mut active_turn_to_clear = None;
         let mut turn_context = None;
@@ -568,23 +579,154 @@ impl Session {
         turn_id: &str,
         reason: TurnAbortReason,
     ) -> bool {
-        let active_turn = {
-            let mut active = self.active_turn.lock().await;
-            if active
-                .as_ref()
-                .and_then(|active_turn| active_turn.task.as_ref())
-                .is_some_and(|task| task.turn_context.sub_id == turn_id)
-            {
-                if matches!(
-                    reason,
-                    TurnAbortReason::Interrupted | TurnAbortReason::BudgetLimited
-                ) {
-                    self.mark_interrupted();
+        self.abort_turn_if_active_with_mode_check(turn_id, reason, None)
+            .await
+    }
+
+    /// Register a tool future at output-item completion, before it can be queued without polling.
+    pub(crate) async fn register_in_flight_tool_call(
+        &self,
+        turn_id: &str,
+    ) -> Option<(crate::state::InFlightToolCallGuard, u64)> {
+        loop {
+            let retry_state = {
+                let active = self.active_turn.lock().await;
+                let active_turn = active.as_ref()?;
+                let task = active_turn.task.as_ref()?;
+                if task.turn_context.sub_id != turn_id {
+                    return None;
                 }
-                active.take()
-            } else {
-                None
+                match active_turn.turn_state.try_lock() {
+                    Ok(mut turn_state) => return turn_state.begin_in_flight_tool_call(),
+                    Err(_) => Some(Arc::clone(&active_turn.turn_state)),
+                }
+            };
+            if let Some(turn_state) = retry_state {
+                {
+                    let _turn_state = turn_state.lock().await;
+                }
             }
+        }
+    }
+
+    /// Snapshot tool dispatch state before consulting external job inventories.
+    pub(crate) async fn reviewer_tool_dispatch_snapshot(
+        &self,
+        turn_id: &str,
+    ) -> Option<(u64, usize)> {
+        loop {
+            let retry_state = {
+                let active = self.active_turn.lock().await;
+                let active_turn = active.as_ref()?;
+                let task = active_turn.task.as_ref()?;
+                if task.turn_context.sub_id != turn_id
+                    || task.kind != crate::state::TaskKind::Regular
+                {
+                    return None;
+                }
+                match active_turn.turn_state.try_lock() {
+                    Ok(turn_state) => {
+                        return Some((
+                            turn_state.tool_dispatch_epoch,
+                            turn_state
+                                .in_flight_tool_calls
+                                .load(std::sync::atomic::Ordering::Acquire),
+                        ));
+                    }
+                    Err(_) => Some(Arc::clone(&active_turn.turn_state)),
+                }
+            };
+            if let Some(turn_state) = retry_state {
+                {
+                    let _turn_state = turn_state.lock().await;
+                }
+            }
+        }
+    }
+
+    /// Abort a reviewer generation only when no model-emitted tool future is in flight.
+    pub(crate) async fn abort_model_only_turn_if_active(
+        self: &Arc<Self>,
+        turn_id: &str,
+        expected_tool_dispatch_epoch: u64,
+        reason: TurnAbortReason,
+    ) -> Result<bool, String> {
+        let aborted = self
+            .abort_turn_if_active_with_mode_check(
+                turn_id,
+                reason,
+                Some(expected_tool_dispatch_epoch),
+            )
+            .await;
+        if aborted {
+            self.flush_rollout()
+                .await
+                .map_err(|error| format!("failed to flush reviewer abort event: {error}"))?;
+        }
+        Ok(aborted)
+    }
+
+    async fn abort_turn_if_active_with_mode_check(
+        self: &Arc<Self>,
+        turn_id: &str,
+        reason: TurnAbortReason,
+        expected_tool_dispatch_epoch: Option<u64>,
+    ) -> bool {
+        let active_turn = loop {
+            let (retry_state, active_turn) = {
+                let mut active = self.active_turn.lock().await;
+                let Some(current) = active.as_ref() else {
+                    return false;
+                };
+                let Some(task) = current.task.as_ref() else {
+                    return false;
+                };
+                if task.turn_context.sub_id != turn_id {
+                    return false;
+                }
+                let retry_state =
+                    if let Some(expected_tool_dispatch_epoch) = expected_tool_dispatch_epoch {
+                        if task.kind != crate::state::TaskKind::Regular {
+                            return false;
+                        }
+                        match current.turn_state.try_lock() {
+                            Ok(turn_state) => {
+                                if turn_state.tool_dispatch_epoch != expected_tool_dispatch_epoch
+                                    || turn_state
+                                        .in_flight_tool_calls
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        != 0
+                                {
+                                    return false;
+                                }
+                                drop(turn_state);
+                                None
+                            }
+                            Err(_) => Some(Arc::clone(&current.turn_state)),
+                        }
+                    } else {
+                        None
+                    };
+                let active_turn = if retry_state.is_none() {
+                    if matches!(
+                        reason,
+                        TurnAbortReason::Interrupted | TurnAbortReason::BudgetLimited
+                    ) {
+                        self.mark_interrupted();
+                    }
+                    active.take()
+                } else {
+                    None
+                };
+                (retry_state, active_turn)
+            };
+            if let Some(turn_state) = retry_state {
+                {
+                    let _turn_state = turn_state.lock().await;
+                }
+                continue;
+            }
+            break active_turn;
         };
         let Some(mut active_turn) = active_turn else {
             return false;
