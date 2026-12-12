@@ -645,6 +645,11 @@ impl Session {
             git_enrichment_policy,
             windows_sandbox_proxy_settings_mode,
         } = args;
+        let environment_selections = environment::bound_environment_selections(
+            &environment_selections,
+            config.rencrow_read_only,
+        )
+        .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
         match &mut conversation_history {
             InitialHistory::Resumed(history) => {
                 history.history = Arc::new(
@@ -1332,6 +1337,11 @@ impl Session {
             .permissions
             .network
             .as_ref()
+            .filter(|_| {
+                !session_configuration
+                    .original_config_do_not_use
+                    .rencrow_read_only
+            })
             .cloned()
         else {
             self.services.network_proxy.store(None);

@@ -1,4 +1,6 @@
 // Modified by RenCrow Switch Core, 2026-09-22: handle durable compaction markers.
+#[path = "environment_read_only_tests.rs"]
+mod environment_read_only_tests;
 #[path = "notification_tests.rs"]
 mod notification_tests;
 

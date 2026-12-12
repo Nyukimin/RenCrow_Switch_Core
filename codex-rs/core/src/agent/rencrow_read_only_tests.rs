@@ -1,4 +1,9 @@
 use super::*;
+use codex_protocol::permissions::FileSystemAccessMode;
+use codex_protocol::permissions::FileSystemPath;
+use codex_protocol::permissions::FileSystemSandboxEntry;
+use codex_protocol::permissions::FileSystemSandboxPolicy;
+use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use pretty_assertions::assert_eq;
 
@@ -36,6 +41,45 @@ fn workspace_write_loses_only_its_write_access() {
             .map(|entry| &entry.path)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn read_only_restricts_network_and_preserves_denied_paths() {
+    let file_system = FileSystemSandboxPolicy::restricted(vec![
+        FileSystemSandboxEntry::new(
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::Root,
+            },
+            FileSystemAccessMode::Write,
+        ),
+        FileSystemSandboxEntry::new(
+            FileSystemPath::GlobPattern {
+                pattern: "private/**".to_string(),
+            },
+            FileSystemAccessMode::Deny,
+        ),
+    ]);
+    let profile =
+        PermissionProfile::from_runtime_permissions(&file_system, NetworkSandboxPolicy::Enabled);
+
+    let narrowed = read_only_profile(&profile).expect("managed profile narrows");
+    let (narrowed_file_system, network) = narrowed.to_runtime_permissions();
+
+    assert_eq!(network, NetworkSandboxPolicy::Restricted);
+    assert_eq!(narrowed.enforcement(), profile.enforcement());
+    assert!(
+        narrowed_file_system
+            .entries
+            .iter()
+            .all(|entry| entry.access != FileSystemAccessMode::Write)
+    );
+    assert!(narrowed_file_system.entries.iter().any(|entry| {
+        entry.path
+            == FileSystemPath::GlobPattern {
+                pattern: "private/**".to_string(),
+            }
+            && entry.access == FileSystemAccessMode::Deny
+    }));
 }
 
 #[test]

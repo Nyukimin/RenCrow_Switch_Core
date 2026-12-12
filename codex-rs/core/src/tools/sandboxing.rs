@@ -392,6 +392,8 @@ pub(crate) struct SandboxAttempt<'a> {
     /// Canonical permissions before this host materializes workspace roots.
     pub exec_server_permissions: &'a codex_protocol::models::PermissionProfile,
     pub enforce_managed_network: bool,
+    /// The read-only role cannot inherit controller or owner network authority.
+    pub read_only_role: bool,
     pub(crate) manager: &'a SandboxManager,
     pub(crate) sandbox_cwd: &'a PathUri,
     pub(crate) workspace_roots: &'a [PathUri],
@@ -449,6 +451,19 @@ pub(crate) fn configured_windows_sandbox_selection(
 }
 
 impl<'a> SandboxAttempt<'a> {
+    fn managed_network_enforced(&self) -> bool {
+        self.enforce_managed_network && !self.read_only_role
+    }
+
+    fn apply_role_network_ceiling(&self, command: &mut SandboxCommand) {
+        if self.read_only_role {
+            command.managed_network = None;
+            if let Some(additional_permissions) = &mut command.additional_permissions {
+                additional_permissions.network = None;
+            }
+        }
+    }
+
     /// Whether this attempt bypasses sandboxing required by its ambient policy.
     /// Use the requested policy, not the controller's wrapper, for remote executors.
     pub(crate) fn is_escalated(&self) -> bool {
@@ -465,7 +480,7 @@ impl<'a> SandboxAttempt<'a> {
         fallback: Option<&'b NetworkProxy>,
     ) -> Option<&'b NetworkProxy> {
         // Execution-only proxies need no fallback; offline attempts must not revive one.
-        if self.enforce_managed_network {
+        if self.managed_network_enforced() {
             self.network_proxy.or(fallback)
         } else {
             None
@@ -474,11 +489,12 @@ impl<'a> SandboxAttempt<'a> {
 
     pub fn env_for(
         &self,
-        command: SandboxCommand,
+        mut command: SandboxCommand,
         options: ExecOptions,
         network: Option<&NetworkProxy>,
         environment_id: Option<&str>,
     ) -> Result<crate::sandboxing::ExecRequest, CodexErr> {
+        self.apply_role_network_ceiling(&mut command);
         let network = self.network_proxy(network);
         let request = self
             .manager
@@ -486,7 +502,7 @@ impl<'a> SandboxAttempt<'a> {
                 command,
                 permissions: self.permissions,
                 sandbox: self.sandbox,
-                enforce_managed_network: self.enforce_managed_network,
+                enforce_managed_network: self.managed_network_enforced(),
                 environment_id,
                 network,
                 sandbox_policy_cwd: self.sandbox_cwd,
@@ -505,9 +521,10 @@ impl<'a> SandboxAttempt<'a> {
 
     pub fn env_for_exec_server(
         &self,
-        command: SandboxCommand,
+        mut command: SandboxCommand,
         options: ExecOptions,
     ) -> Result<crate::sandboxing::ExecRequest, CodexErr> {
+        self.apply_role_network_ceiling(&mut command);
         let managed_network = command.managed_network.clone();
         let exec_server_permissions = effective_permission_profile(
             self.exec_server_permissions,
@@ -520,7 +537,7 @@ impl<'a> SandboxAttempt<'a> {
                 permissions: self.permissions,
                 // The exec-server must receive the native command, not this host's wrapper.
                 sandbox: SandboxType::None,
-                enforce_managed_network: self.enforce_managed_network,
+                enforce_managed_network: self.managed_network_enforced(),
                 environment_id: None,
                 network: None,
                 sandbox_policy_cwd: self.sandbox_cwd,
@@ -550,7 +567,7 @@ impl<'a> SandboxAttempt<'a> {
                 windows_sandbox_proxy_settings_mode: None,
                 use_legacy_landlock: self.use_legacy_landlock,
             });
-            exec_request.exec_server_enforce_managed_network = self.enforce_managed_network;
+            exec_request.exec_server_enforce_managed_network = self.managed_network_enforced();
         }
         Ok(exec_request)
     }

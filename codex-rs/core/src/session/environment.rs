@@ -42,6 +42,47 @@ pub(super) fn validate_environment_selections(
     Ok(())
 }
 
+/// Applies the read-only role ceiling to every ready attachment before the selections are
+/// published. Pending, thread-owned, and failed selections retain their existing lifecycle.
+pub(super) fn bound_environment_selections(
+    selections: &[TurnEnvironmentSelection],
+    read_only: bool,
+) -> ConstraintResult<Vec<TurnEnvironmentSelection>> {
+    if !read_only {
+        return Ok(selections.to_vec());
+    }
+
+    selections
+        .iter()
+        .map(|selection| {
+            let mut bounded = selection.clone();
+            if let EnvironmentConfigState::Ready(config) = &selection.config {
+                let config = bound_ready_environment_config(selection, config, read_only)?;
+                bounded.config = EnvironmentConfigState::Ready(config);
+            }
+            Ok(bounded)
+        })
+        .collect()
+}
+
+fn bound_ready_environment_config(
+    selection: &TurnEnvironmentSelection,
+    config: &EnvironmentConfig,
+    read_only: bool,
+) -> ConstraintResult<EnvironmentConfig> {
+    if !read_only {
+        return Ok(config.clone());
+    }
+    crate::agent::rencrow_read_only::read_only_environment_config(config).map_err(|error| {
+        ConstraintError::InvalidValue {
+            field_name: "environments",
+            candidate: selection.environment_id.clone(),
+            allowed: format!("read-only environment configuration ({error})"),
+            requirement_source: codex_config::RequirementSource::Unknown,
+        }
+    })
+}
+
 fn validate_environment_config(
     selection: &TurnEnvironmentSelection,
     config: &EnvironmentConfig,
@@ -174,6 +215,15 @@ impl Session {
         selection: &TurnEnvironmentSelection,
         config: EnvironmentConfig,
     ) -> CodexResult<()> {
+        let read_only = self
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .original_config_do_not_use
+            .rencrow_read_only;
+        let config = bound_ready_environment_config(selection, &config, read_only)
+            .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
         validate_environment_config(selection, &config)?;
         self.update_environment_configuration(selection, EnvironmentConfigState::Ready(config))
             .await

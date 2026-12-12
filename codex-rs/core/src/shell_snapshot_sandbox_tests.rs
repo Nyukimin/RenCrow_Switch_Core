@@ -39,6 +39,7 @@ async fn snapshot_failure_omits_credentials_and_stops_descendants(
         permissions: &permissions,
         exec_server_permissions: &permissions,
         enforce_managed_network: false,
+        read_only_role: false,
         manager: &manager,
         sandbox_cwd: &cwd_uri,
         workspace_roots: std::slice::from_ref(&cwd_uri),

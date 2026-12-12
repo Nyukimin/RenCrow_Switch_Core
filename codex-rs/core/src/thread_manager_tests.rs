@@ -482,6 +482,197 @@ async fn thread_id_generator_does_not_replace_resumed_thread_id() {
 }
 
 #[tokio::test]
+async fn direct_cold_v1_child_resume_reapplies_role_security() {
+    let temp_dir = tempdir().expect("tempdir");
+    let mut config = test_config().await;
+    config.codex_home = temp_dir.path().join("codex-home").abs();
+    config.cwd = config.codex_home.abs();
+    std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+    config
+        .permissions
+        .set_workspace_roots(vec![config.cwd.clone()]);
+    config
+        .permissions
+        .set_permission_profile(codex_protocol::models::PermissionProfile::workspace_write())
+        .expect("set scoped workspace-write profile");
+    config.rencrow_tool_allowlist =
+        Some(vec!["exec_command".to_string(), "apply_patch".to_string()]);
+    let role_path = config.codex_home.join("reader.toml");
+    std::fs::write(
+        &role_path,
+        "rencrow_tool_allowlist = [\"exec_command\"]\nrencrow_read_only = true\n",
+    )
+    .expect("write reader role");
+    config.agent_roles.insert(
+        "reader".to_string(),
+        crate::config::AgentRoleConfig {
+            description: None,
+            config_file: Some(role_path.to_path_buf()),
+            nickname_candidates: None,
+        },
+    );
+    let _ = config.features.enable(codex_features::Feature::Collab);
+
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let owner = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start owner thread");
+    let child = owner
+        .thread
+        .session
+        .services
+        .agent_control
+        .spawn_agent_with_metadata(
+            config.clone(),
+            vec![UserInput::Text {
+                text: "resume policy check".to_string(),
+                text_elements: Vec::new(),
+            }],
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: owner.thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("reader".to_string()),
+            })),
+            SpawnAgentOptions {
+                parent_thread_id: Some(owner.thread_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn V1 child with saved role");
+    let child_thread = manager
+        .get_thread(child.thread_id)
+        .await
+        .expect("child thread should be loaded");
+    assert_eq!(
+        child_thread.multi_agent_version(),
+        Some(MultiAgentVersion::V1)
+    );
+    child_thread.ensure_rollout_materialized().await;
+    child_thread
+        .flush_rollout()
+        .await
+        .expect("flush child rollout");
+    let rollout_path = child_thread
+        .rollout_path()
+        .expect("child rollout path should exist");
+    let rollout_history = RolloutRecorder::get_rollout_history(&rollout_path)
+        .await
+        .expect("read child rollout");
+    let history_items = rollout_history.get_rollout_items().to_vec();
+    assert!(history_items.iter().any(|item| {
+        matches!(
+            item,
+            RolloutItem::SessionMeta(meta_line)
+                if meta_line.meta.id == child.thread_id
+                    && meta_line.meta.agent_role.as_deref() == Some("reader")
+        )
+    }));
+    owner
+        .thread
+        .session
+        .services
+        .agent_control
+        .shutdown_live_agent(child.thread_id)
+        .await
+        .expect("shut down V1 child");
+    let _ = manager.remove_thread(&child.thread_id).await;
+
+    let mut resume_config = config.clone();
+    resume_config.rencrow_tool_allowlist = None;
+    resume_config.rencrow_read_only = false;
+    let resumed = manager
+        .resume_thread_with_history(
+            resume_config.clone(),
+            InitialHistory::Resumed(ResumedHistory {
+                conversation_id: child.thread_id,
+                history: Arc::new(history_items.clone()),
+                rollout_path: Some(rollout_path.clone()),
+            }),
+            Arc::clone(&manager.state.auth_manager),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        )
+        .await
+        .expect("directly resume cold V1 child");
+    let resumed_config = resumed.thread.session.get_config().await;
+    assert_eq!(
+        resumed_config.rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string()])
+    );
+    assert!(resumed_config.rencrow_read_only);
+    let effective_profile = resumed_config.permissions.effective_permission_profile();
+    let file_system_policy = effective_profile.file_system_sandbox_policy();
+    assert_eq!(
+        file_system_policy.kind,
+        codex_protocol::permissions::FileSystemSandboxKind::Restricted
+    );
+    assert!(
+        file_system_policy.entries.iter().all(|entry| {
+            entry.access != codex_protocol::permissions::FileSystemAccessMode::Write
+        })
+    );
+    assert_eq!(
+        effective_profile.network_sandbox_policy(),
+        codex_protocol::permissions::NetworkSandboxPolicy::Restricted
+    );
+
+    let owner_config = owner.thread.session.get_config().await;
+    assert_eq!(
+        owner_config.rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string(), "apply_patch".to_string()])
+    );
+    assert!(!owner_config.rencrow_read_only);
+    assert_eq!(
+        owner_config.permissions.permission_profile(),
+        &codex_protocol::models::PermissionProfile::workspace_write()
+    );
+
+    resumed
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down resumed child");
+    owner
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down owner thread");
+    let _ = manager.remove_thread(&resumed.thread_id).await;
+    let _ = manager.remove_thread(&owner.thread_id).await;
+
+    let cold_owner_error = manager
+        .resume_thread_with_history(
+            resume_config,
+            InitialHistory::Resumed(ResumedHistory {
+                conversation_id: child.thread_id,
+                history: Arc::new(history_items),
+                rollout_path: Some(rollout_path),
+            }),
+            Arc::clone(&manager.state.auth_manager),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        )
+        .await
+        .err()
+        .expect("direct resume without a live owner authority must fail closed");
+    assert!(matches!(
+        cold_owner_error.details(),
+        codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
+            if message.contains("no live owner or ancestor")
+                && message.contains("resume the owning thread first")
+    ));
+}
+
+#[tokio::test]
 async fn child_session_inherits_client_mcp_extensions() {
     let temp_dir = tempdir().expect("tempdir");
     let mut config = test_config().await;

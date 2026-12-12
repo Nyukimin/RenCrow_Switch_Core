@@ -415,6 +415,7 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         permissions: &permissions,
         exec_server_permissions: &permissions,
         enforce_managed_network: false,
+        read_only_role: false,
         manager: &manager,
         sandbox_cwd: &cwd_uri,
         workspace_roots: std::slice::from_ref(&cwd_uri),

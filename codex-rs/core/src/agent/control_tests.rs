@@ -804,23 +804,60 @@ async fn ensure_v2_child_loaded_preserves_evicted_parent_authority() {
     check_v2_agent_reload(V2ReloadRoute::NestedParent).await;
 }
 
+#[tokio::test]
+async fn ensure_v2_agent_loaded_restores_role_security_for_sender_route() {
+    check_v2_agent_reload(V2ReloadRoute::ReadOnlySender).await;
+}
+
+#[tokio::test]
+async fn ensure_v2_agent_loaded_restores_role_security_for_owner_route() {
+    check_v2_agent_reload(V2ReloadRoute::ReadOnlyNestedParent).await;
+}
+
 #[derive(Clone, Copy)]
 enum V2ReloadRoute {
     Sender,
     NestedParent,
+    ReadOnlySender,
+    ReadOnlyNestedParent,
+}
+
+fn assert_read_only_profile(profile: &PermissionProfile) {
+    let file_system = profile.file_system_sandbox_policy();
+    assert_eq!(
+        file_system.kind,
+        codex_protocol::permissions::FileSystemSandboxKind::Restricted
+    );
+    assert!(
+        file_system.entries.iter().all(|entry| {
+            entry.access != codex_protocol::permissions::FileSystemAccessMode::Write
+        })
+    );
+    assert_eq!(
+        profile.network_sandbox_policy(),
+        codex_protocol::permissions::NetworkSandboxPolicy::Restricted
+    );
 }
 
 async fn spawn_v2_reload_test_child(
     control: &LocalAgentControl,
-    config: Config,
+    mut config: Config,
     parent: &CodexThread,
     task_name: &str,
+    role_name: Option<&str>,
 ) -> LiveAgent {
+    if let Some(role_name) = role_name {
+        crate::agent::role::apply_role_to_config(&mut config, Some(role_name))
+            .await
+            .expect("role should apply to test child");
+        crate::agent::child_config::apply_read_only_role_permissions(&mut config)
+            .expect("read-only role should narrow test child");
+    }
     let source = thread_spawn_source(
         parent.session.thread_id,
         &parent.session_source,
         next_thread_spawn_depth(&parent.session_source),
-        /*agent_role*/ None,
+        role_name,
         Some(task_name.to_string()),
     )
     .expect("child source");
@@ -839,6 +876,11 @@ async fn spawn_v2_reload_test_child(
 }
 
 async fn check_v2_agent_reload(route: V2ReloadRoute) {
+    let role_read_only = matches!(
+        route,
+        V2ReloadRoute::ReadOnlySender | V2ReloadRoute::ReadOnlyNestedParent
+    );
+    let role_name = role_read_only.then_some("explorer");
     let (home, mut config) = test_config().await;
     let _ = config.features.enable(Feature::MultiAgentV2);
     let _ = config.features.enable(Feature::Sqlite);
@@ -847,8 +889,36 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
     config.permissions.allow_login_shell = true;
     config
         .permissions
-        .set_permission_profile(PermissionProfile::read_only())
-        .expect("read-only parent profile");
+        .set_permission_profile(if role_read_only {
+            PermissionProfile::workspace_write()
+        } else {
+            PermissionProfile::read_only()
+        })
+        .expect("parent profile");
+    if role_read_only {
+        config.rencrow_tool_allowlist = Some(vec![
+            "exec_command".to_string(),
+            "apply_patch".to_string(),
+            "view_image".to_string(),
+        ]);
+        let role_path = home.path().join("read-only-explorer.toml");
+        tokio::fs::write(
+            &role_path,
+            r#"rencrow_tool_allowlist = ["exec_command", "view_image"]
+rencrow_read_only = true
+"#,
+        )
+        .await
+        .expect("write read-only role config");
+        config.agent_roles.insert(
+            "explorer".to_string(),
+            AgentRoleConfig {
+                description: Some("read-only test role".to_string()),
+                config_file: Some(role_path),
+                nickname_candidates: None,
+            },
+        );
+    }
     let harness = AgentControlHarness::new_with_config(home, config).await;
     let client_mcp_extensions =
         ClientMcpExtensions::new([(OPENAI_FORM_EXTENSION_ID.to_string(), serde_json::json!({}))]);
@@ -874,13 +944,14 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
         .expect("start root thread");
     let control = root.thread.session.services.agent_control.clone();
     let parent_thread = match route {
-        V2ReloadRoute::Sender => root.thread,
-        V2ReloadRoute::NestedParent => {
+        V2ReloadRoute::Sender | V2ReloadRoute::ReadOnlySender => root.thread,
+        V2ReloadRoute::NestedParent | V2ReloadRoute::ReadOnlyNestedParent => {
             let parent = spawn_v2_reload_test_child(
                 &control,
                 harness.config.clone(),
                 &root.thread,
                 "parent",
+                None,
             )
             .await;
             harness
@@ -897,7 +968,8 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
     let mut child_config = harness.config.clone();
     child_config.model = Some("gpt-5.6-luna".to_string());
     let spawned_agent =
-        spawn_v2_reload_test_child(&control, child_config, &parent_thread, "worker").await;
+        spawn_v2_reload_test_child(&control, child_config, &parent_thread, "worker", role_name)
+            .await;
     let agent_path = spawned_agent
         .metadata
         .agent_path
@@ -908,6 +980,16 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
         .get_thread(spawned_agent.thread_id)
         .await
         .expect("child thread should exist");
+    if role_read_only {
+        let child_config = child_thread.session.get_config().await;
+        assert_eq!(
+            child_config.rencrow_tool_allowlist,
+            Some(vec!["exec_command".to_string(), "view_image".to_string()])
+        );
+        assert!(child_config.rencrow_read_only);
+        let child_turn = child_thread.session.new_default_turn().await;
+        assert_read_only_profile(&child_turn.permission_profile());
+    }
     child_thread
         .inject_response_items(vec![assistant_message(
             "child persisted",
@@ -960,11 +1042,11 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
 
     let mut parent_turn = parent_thread.session.new_default_turn().await;
     match route {
-        V2ReloadRoute::Sender => control
+        V2ReloadRoute::Sender | V2ReloadRoute::ReadOnlySender => control
             .ensure_v2_agent_loaded(sender_config, spawned_agent.thread_id, /*parent*/ None)
             .await
             .expect("known v2 agent should reload"),
-        V2ReloadRoute::NestedParent => {
+        V2ReloadRoute::NestedParent | V2ReloadRoute::ReadOnlyNestedParent => {
             let environment = parent_turn
                 .initial_environments
                 .primary()
@@ -1006,26 +1088,76 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
         .get_thread(spawned_agent.thread_id)
         .await
         .expect("reloaded child thread should exist");
+    if role_read_only {
+        let reloaded_config = reloaded_child.session.get_config().await;
+        assert_eq!(
+            reloaded_config.rencrow_tool_allowlist,
+            Some(vec!["exec_command".to_string(), "view_image".to_string()])
+        );
+        assert!(reloaded_config.rencrow_read_only);
+        let reloaded_turn = reloaded_child.session.new_default_turn().await;
+        assert_read_only_profile(&reloaded_turn.permission_profile());
+    }
     let reloaded_instructions = reloaded_child.session.inherited_instructions().await;
     assert_eq!(
         (reloaded_instructions.user, reloaded_instructions.thread),
         (inherited_instructions.user, inherited_instructions.thread),
         "reloading a child must retain both parent snapshots, even if residency evicts the parent",
     );
-    if matches!(route, V2ReloadRoute::NestedParent) {
+    if matches!(
+        route,
+        V2ReloadRoute::NestedParent | V2ReloadRoute::ReadOnlyNestedParent
+    ) {
         let reloaded_turn = reloaded_child.session.new_default_turn().await;
-        assert_eq!(
-            (
-                reloaded_turn.initial_environments.to_selections(),
-                reloaded_turn.permission_profile(),
+        if role_read_only {
+            let child_environment = reloaded_turn
+                .initial_environments
+                .primary()
+                .expect("reloaded child environment");
+            let parent_environment = parent_turn
+                .initial_environments
+                .primary()
+                .expect("parent environment");
+            assert_read_only_profile(child_environment.permission_profile());
+            assert_eq!(
+                child_environment.selection().environment_id,
+                parent_environment.selection().environment_id
+            );
+            assert_eq!(
+                child_environment.selection().cwd,
+                parent_environment.selection().cwd
+            );
+            assert_eq!(
+                child_environment.workspace_roots(),
+                parent_environment.workspace_roots()
+            );
+            assert!(
+                parent_environment
+                    .permission_profile()
+                    .file_system_sandbox_policy()
+                    .entries
+                    .iter()
+                    .any(|entry| entry.access
+                        == codex_protocol::permissions::FileSystemAccessMode::Write)
+            );
+            assert_eq!(
                 reloaded_child.client_mcp_extensions(),
-            ),
-            (
-                parent_turn.initial_environments.to_selections(),
-                parent_turn.permission_profile(),
-                client_mcp_extensions,
-            ),
-        );
+                client_mcp_extensions
+            );
+        } else {
+            assert_eq!(
+                (
+                    reloaded_turn.initial_environments.to_selections(),
+                    reloaded_turn.permission_profile(),
+                    reloaded_child.client_mcp_extensions(),
+                ),
+                (
+                    parent_turn.initial_environments.to_selections(),
+                    parent_turn.permission_profile(),
+                    client_mcp_extensions,
+                ),
+            );
+        }
         assert!(Arc::ptr_eq(
             &reloaded_child.session.services.exec_policy,
             &parent_thread.session.services.exec_policy,
@@ -1260,10 +1392,15 @@ async fn cold_resume_with_thread_instructions_preserves_lazy_v2_child_inheritanc
         .expect("start parent with thread instructions");
     let parent_thread_id = parent.thread_id;
     let control = &parent.thread.session.services.agent_control;
-    let worker_thread_id =
-        spawn_v2_reload_test_child(control, harness.config.clone(), &parent.thread, "worker")
-            .await
-            .thread_id;
+    let worker_thread_id = spawn_v2_reload_test_child(
+        control,
+        harness.config.clone(),
+        &parent.thread,
+        "worker",
+        None,
+    )
+    .await
+    .thread_id;
     let worker = harness
         .manager
         .get_thread(worker_thread_id)
@@ -1275,7 +1412,7 @@ async fn cold_resume_with_thread_instructions_preserves_lazy_v2_child_inheritanc
 
     let target_thread_id = if nested {
         let grandchild_id =
-            spawn_v2_reload_test_child(control, harness.config.clone(), &worker, "reviewer")
+            spawn_v2_reload_test_child(control, harness.config.clone(), &worker, "reviewer", None)
                 .await
                 .thread_id;
         let grandchild = harness
@@ -1435,14 +1572,24 @@ async fn v2_sibling_reload_preserves_shared_instructions_after_root_unloads(shar
         .await
         .thread_provider;
     let control = &root.thread.session.services.agent_control;
-    let sender_id =
-        spawn_v2_reload_test_child(control, harness.config.clone(), &root.thread, "sender")
-            .await
-            .thread_id;
-    let target_id =
-        spawn_v2_reload_test_child(control, harness.config.clone(), &root.thread, "target")
-            .await
-            .thread_id;
+    let sender_id = spawn_v2_reload_test_child(
+        control,
+        harness.config.clone(),
+        &root.thread,
+        "sender",
+        None,
+    )
+    .await
+    .thread_id;
+    let target_id = spawn_v2_reload_test_child(
+        control,
+        harness.config.clone(),
+        &root.thread,
+        "target",
+        None,
+    )
+    .await
+    .thread_id;
     let sender = harness
         .manager
         .get_thread(sender_id)
@@ -4313,7 +4460,38 @@ async fn spawn_thread_subagent_uses_role_specific_nickname_candidates() {
 
 #[tokio::test]
 async fn resume_thread_subagent_restores_stored_metadata() {
-    let (home, config) = test_config().await;
+    let (home, mut config) = test_config().await;
+    config
+        .permissions
+        .set_permission_profile(PermissionProfile::workspace_write())
+        .expect("parent workspace-write profile");
+    let expected_read_only_profile = PermissionProfile::workspace_write()
+        .intersect_with_read_only()
+        .expect("workspace-write profile should have a read-only intersection");
+    config.rencrow_tool_allowlist = Some(vec![
+        "exec_command".to_string(),
+        "apply_patch".to_string(),
+        "view_image".to_string(),
+    ]);
+    let role_path = home.path().join("explorer-role.toml");
+    tokio::fs::write(
+        &role_path,
+        r#"developer_instructions = "Role instructions"
+model = "gpt-5.6-luna"
+rencrow_tool_allowlist = ["exec_command", "view_image"]
+rencrow_read_only = true
+"#,
+    )
+    .await
+    .expect("write explorer role config");
+    config.agent_roles.insert(
+        "explorer".to_string(),
+        AgentRoleConfig {
+            description: Some("Explorer role".to_string()),
+            config_file: Some(role_path),
+            nickname_candidates: None,
+        },
+    );
     let thread_store = Arc::new(InMemoryThreadStore::default());
     let auth_manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("dummy"));
     let manager = ThreadManager::new(
@@ -4344,11 +4522,17 @@ async fn resume_thread_subagent_restores_stored_metadata() {
     let (parent_thread_id, _parent_thread) = harness.start_thread().await;
     let agent_path = AgentPath::from_string("/root/explorer".to_string())
         .expect("test agent path should be valid");
+    let mut child_config = harness.config.clone();
+    crate::agent::role::apply_role_to_config(&mut child_config, Some("explorer"))
+        .await
+        .expect("apply explorer role to initial child");
+    crate::agent::child_config::apply_read_only_role_permissions(&mut child_config)
+        .expect("narrow initial child profile");
 
     let child_thread_id = harness
         .control
         .spawn_agent(
-            harness.config.clone(),
+            child_config,
             text_input("hello child"),
             Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id,
@@ -4396,6 +4580,16 @@ async fn resume_thread_subagent_restores_stored_metadata() {
         .expect("child should initialize before shutdown");
     }
     let original_snapshot = child_thread.config_snapshot().await;
+    let original_config = child_thread.session.get_config().await;
+    assert_eq!(
+        original_config.rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string(), "view_image".to_string()])
+    );
+    assert!(original_config.rencrow_read_only);
+    assert_eq!(
+        original_config.permissions.permission_profile(),
+        &expected_read_only_profile
+    );
     let original_nickname = original_snapshot
         .session_source
         .get_nickname()
@@ -4444,13 +4638,22 @@ async fn resume_thread_subagent_restores_stored_metadata() {
         .expect("resume should succeed");
     assert_eq!(resumed_thread_id, child_thread_id);
 
-    let resumed_snapshot = harness
+    let resumed_child = harness
         .manager
         .get_thread(resumed_thread_id)
         .await
-        .expect("resumed child thread should exist")
-        .config_snapshot()
-        .await;
+        .expect("resumed child thread should exist");
+    let resumed_snapshot = resumed_child.config_snapshot().await;
+    let resumed_config = resumed_child.session.get_config().await;
+    assert_eq!(
+        resumed_config.rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string(), "view_image".to_string()])
+    );
+    assert!(resumed_config.rencrow_read_only);
+    assert_eq!(
+        resumed_config.permissions.permission_profile(),
+        &expected_read_only_profile
+    );
     let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
         parent_thread_id: resumed_parent_thread_id,
         depth: resumed_depth,
@@ -4473,6 +4676,61 @@ async fn resume_thread_subagent_restores_stored_metadata() {
         .shutdown_live_agent(resumed_thread_id)
         .await
         .expect("resumed child shutdown should submit");
+}
+
+#[tokio::test]
+async fn role_security_overlay_preserves_resume_model_and_instructions() {
+    let (home, mut config) = test_config().await;
+    config.model = Some("gpt-5.6-sol".to_string());
+    config.developer_instructions = Some("caller instructions".to_string());
+    config.service_tier = Some("default".to_string());
+    config.rencrow_tool_allowlist = Some(vec![
+        "exec_command".to_string(),
+        "apply_patch".to_string(),
+        "view_image".to_string(),
+    ]);
+    let role_path = home.path().join("security-overlay-role.toml");
+    tokio::fs::write(
+        &role_path,
+        r#"developer_instructions = "role instructions"
+model = "gpt-5.6-luna"
+service_tier = "priority"
+rencrow_tool_allowlist = ["exec_command", "view_image"]
+rencrow_read_only = true
+"#,
+    )
+    .await
+    .expect("write role config");
+    config.agent_roles.insert(
+        "custom".to_string(),
+        AgentRoleConfig {
+            description: Some("custom role".to_string()),
+            config_file: Some(role_path),
+            nickname_candidates: None,
+        },
+    );
+
+    crate::agent::role::apply_role_security_to_config(&mut config, Some("custom"))
+        .await
+        .expect("apply security role overlay");
+
+    assert_eq!(
+        (
+            config.model,
+            config.developer_instructions,
+            config.service_tier,
+        ),
+        (
+            Some("gpt-5.6-sol".to_string()),
+            Some("caller instructions".to_string()),
+            Some("default".to_string()),
+        )
+    );
+    assert_eq!(
+        config.rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string(), "view_image".to_string()])
+    );
+    assert!(config.rencrow_read_only);
 }
 
 #[tokio::test]
@@ -5139,13 +5397,37 @@ async fn resume_closed_child_reopens_open_descendants() {
 
 #[tokio::test]
 async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdown() {
-    let harness = AgentControlHarness::new().await;
+    let (home, mut config) = test_config().await;
+    config.rencrow_tool_allowlist =
+        Some(vec!["exec_command".to_string(), "apply_patch".to_string()]);
+    for (role_name, contents) in [
+        ("explorer", "rencrow_tool_allowlist = [\"exec_command\"]\n"),
+        ("worker", "rencrow_tool_allowlist = [\"apply_patch\"]\n"),
+    ] {
+        let role_path = home.path().join(format!("{role_name}-role.toml"));
+        tokio::fs::write(&role_path, contents)
+            .await
+            .expect("write recursive role config");
+        config.agent_roles.insert(
+            role_name.to_string(),
+            AgentRoleConfig {
+                description: Some(format!("{role_name} role")),
+                config_file: Some(role_path),
+                nickname_candidates: None,
+            },
+        );
+    }
+    let harness = AgentControlHarness::new_with_config(home, config).await;
     let (parent_thread_id, parent_thread) = harness.start_thread().await;
 
+    let mut child_config = harness.config.clone();
+    crate::agent::role::apply_role_to_config(&mut child_config, Some("explorer"))
+        .await
+        .expect("apply explorer role");
     let child_thread_id = harness
         .control
         .spawn_agent(
-            harness.config.clone(),
+            child_config,
             text_input("hello child"),
             Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id,
@@ -5157,10 +5439,19 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
         )
         .await
         .expect("child spawn should succeed");
+    let child_thread = harness
+        .manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("child thread should exist");
+    let mut grandchild_config = child_thread.session.get_config().await.as_ref().clone();
+    crate::agent::role::apply_role_to_config(&mut grandchild_config, Some("worker"))
+        .await
+        .expect("apply worker role");
     let grandchild_thread_id = harness
         .control
         .spawn_agent(
-            harness.config.clone(),
+            grandchild_config,
             text_input("hello grandchild"),
             Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id: child_thread_id,
@@ -5173,11 +5464,6 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
         .await
         .expect("grandchild spawn should succeed");
 
-    let child_thread = harness
-        .manager
-        .get_thread(child_thread_id)
-        .await
-        .expect("child thread should exist");
     let grandchild_thread = harness
         .manager
         .get_thread(grandchild_thread_id)
@@ -5219,6 +5505,32 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
     assert_ne!(
         harness.control.get_status(grandchild_thread_id).await,
         AgentStatus::NotFound
+    );
+    let resumed_child = harness
+        .manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("resumed child should be loaded");
+    let resumed_grandchild = harness
+        .manager
+        .get_thread(grandchild_thread_id)
+        .await
+        .expect("resumed grandchild should be loaded");
+    assert_eq!(
+        resumed_child
+            .session
+            .get_config()
+            .await
+            .rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string()])
+    );
+    assert_eq!(
+        resumed_grandchild
+            .session
+            .get_config()
+            .await
+            .rencrow_tool_allowlist,
+        Some(Vec::new())
     );
 
     let _ = harness

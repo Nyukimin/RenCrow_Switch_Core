@@ -43,6 +43,15 @@ LLMの自制に頼らず、役割に要らないtoolをmodelへ見せず、呼�
 - 設定を切れば上流と同じ挙動に戻る（FORK_RULES.md 改変原則8）。codex-switchは常に設定する。
 - 許可一覧の外のtoolは、model入力にも実行経路にも現れない。一覧の誤りで必要なtoolが見えなくなることはあるが、実行を広げる方向には倒れない。配備時にprompt全文debug記録で各役割の一覧を確認する。
 
+## Failure Knowledge
+
+| ID | Failure / Cause | Invariant / Enforcement | Regression tests |
+| --- | --- | --- | --- |
+| F1 | V1 cold resume restored the child role name without restoring its tool allowlist or read-only limit. | Resolve the recorded child role and owner, intersect their tool limits, and apply read-only after selecting runtime settings. Direct child resume requires a live owner or ancestor to establish authority. | [agent control tests](codex-rs/core/src/agent/control_tests.rs), [public ThreadManager tests](codex-rs/core/src/thread_manager_tests.rs) |
+| F2 | V2 cold reload or reattachment could restore a broader environment profile independently of the bounded thread profile. | Preserve role ceilings on restored thread and owner environments, while retaining owner-side restrictions and roots. | [agent control tests](codex-rs/core/src/agent/control_tests.rs), [public ThreadManager tests](codex-rs/core/src/thread_manager_tests.rs) |
+| F3 | Ready attachments, readiness callbacks, or settings updates could publish a writable profile after the role was configured. | Bound every published Ready config through the canonical mapper; preserve Pending state and owner metadata, keep deny entries, remove stale writable profile identity, and clamp thread settings before publishing `get_config`. | [environment read-only tests](codex-rs/core/src/session/environment_read_only_tests.rs) |
+| F4 | An inherited controller/owner proxy, explicit network addition, or unsandboxed fallback could restore network access for a read-only role. | Suppress proxy authority and network additions at sandbox binding. Require a local process sandbox when the executor does not own sandbox enforcement. Use direct shell mode for read-only execution so the same sandbox applies throughout. | [read-only profile tests](codex-rs/core/src/agent/rencrow_read_only_tests.rs), [sandboxing tests](codex-rs/core/src/tools/sandboxing_tests.rs), [shell selection test](codex-rs/core/src/tools/runtimes/unified_exec.rs) |
+
 ## 検査
 
 - 許可一覧から作ったpolicyが、一覧のtoolだけを許し、namespace付きのtoolを名前だけで呼べないこと。既存policyの制限を緩めないこと。

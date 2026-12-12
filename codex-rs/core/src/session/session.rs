@@ -420,7 +420,10 @@ impl SessionConfiguration {
         let current_cwd = self.cwd().clone();
         if let Some(environments) = &updates.environments {
             next_configuration.legacy_fallback_cwd = environments.legacy_fallback_cwd.clone();
-            next_configuration.environments = environments.environments.clone();
+            next_configuration.environments = super::environment::bound_environment_selections(
+                &environments.environments,
+                self.original_config_do_not_use.rencrow_read_only,
+            )?;
         }
         let cwd_changed = next_configuration.legacy_fallback_cwd != current_cwd;
         if let Some(runtime_workspace_roots) = &updates.runtime_workspace_roots {
@@ -524,6 +527,42 @@ impl SessionConfiguration {
                     )?;
             }
         }
+        if self.original_config_do_not_use.rencrow_read_only {
+            let permission_profile = next_configuration.permission_profile();
+            let read_only_profile = crate::agent::rencrow_read_only::read_only_profile(
+                &permission_profile,
+            )
+            .map_err(|error| ConstraintError::InvalidValue {
+                field_name: "permission_profile",
+                candidate: "read-only role profile".to_string(),
+                allowed: format!("managed read-only permissions ({error})"),
+                requirement_source: codex_config::RequirementSource::Unknown,
+            })?;
+            let read_only_identity = ActivePermissionProfile::read_only();
+            if read_only_profile != permission_profile
+                || next_configuration.active_permission_profile()
+                    != Some(read_only_identity.clone())
+            {
+                let profile_workspace_roots = next_configuration
+                    .permission_profile_state
+                    .profile_workspace_roots()
+                    .to_vec();
+                next_configuration.set_permission_profile_projection(
+                    read_only_profile,
+                    Some(read_only_identity.clone()),
+                    profile_workspace_roots,
+                    Some(&current_file_system_sandbox_policy),
+                )?;
+            }
+            let mut config = (*next_configuration.original_config_do_not_use).clone();
+            config.permissions.network = None;
+            config
+                .permissions
+                .set_permission_profile_from_session_snapshot(
+                    next_configuration.permission_profile_state.snapshot(),
+                )?;
+            next_configuration.original_config_do_not_use = Arc::new(config);
+        }
         if let Some(app_server_client_name) = updates.app_server_client_name.clone() {
             next_configuration.app_server_client_name = Some(app_server_client_name);
         }
@@ -533,8 +572,8 @@ impl SessionConfiguration {
         let next_environments = updates
             .environments
             .as_ref()
-            .map_or(current_environments, |environments| {
-                environments.environments.as_slice()
+            .map_or(current_environments, |_| {
+                next_configuration.environments.as_slice()
             });
         super::environment::validate_environment_selections(next_environments)?;
         // Apply step settings last: the proposed permissions and environment
@@ -1493,8 +1532,11 @@ impl Session {
                 .is_some();
             let managed_network_requirements_enabled = config.managed_network_requirements_enabled();
             let network_approval = Arc::new(NetworkApprovalService::default());
+            let role_network_allowed = !config.rencrow_read_only;
             // The managed proxy can call back into core for allowlist-miss decisions.
-            let network_policy_decider_session = if managed_network_requirements_configured {
+            let network_policy_decider_session = if role_network_allowed
+                && managed_network_requirements_configured
+            {
                 config
                     .permissions
                     .network
@@ -1503,10 +1545,9 @@ impl Session {
             } else {
                 None
             };
-            let blocked_request_observer = config
-                .permissions
-                .network
-                .as_ref()
+            let blocked_request_observer = role_network_allowed
+                .then(|| config.permissions.network.as_ref())
+                .flatten()
                 .map(|_| build_blocked_request_observer(Arc::clone(&network_approval)));
             let network_policy_decider =
                 network_policy_decider_session
@@ -1517,8 +1558,9 @@ impl Session {
                             Arc::clone(network_policy_decider_session),
                         )
                     });
-            let (network_proxy, session_network_proxy) =
-                if let Some(spec) = config
+            let (network_proxy, session_network_proxy) = if !role_network_allowed {
+                (None, None)
+            } else if let Some(spec) = config
                     .permissions
                     .network
                     .as_ref()
@@ -1543,9 +1585,9 @@ impl Session {
                     ))
                     .await?;
                     (Some(network_proxy), Some(session_network_proxy))
-                } else {
-                    (None, None)
-                };
+            } else {
+                (None, None)
+            };
             if let Some(network_proxy) = network_proxy.as_ref()
                 && config
                     .permissions
