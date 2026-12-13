@@ -525,7 +525,11 @@ impl LocalAgentControl {
             && let Some(parent_thread_id) = parent_thread_id.as_ref()
         {
             let _ = state
-                .apply_recorded_owner_role_security_ceiling(&mut config, parent_thread_id.clone())
+                .apply_recorded_owner_role_security_ceiling(
+                    &mut config,
+                    parent_thread_id.clone(),
+                    /*follow_fork_links*/ false,
+                )
                 .await?;
         }
         let is_child = parent_thread_id.is_some();
@@ -1554,7 +1558,11 @@ impl LocalAgentControl {
                     !adopted_caller_parent || state.get_thread(parent_thread_id).await.is_ok();
                 if ceiling_applies {
                     let _ = state
-                        .apply_recorded_owner_role_security_ceiling(&mut config, parent_thread_id)
+                        .apply_recorded_owner_role_security_ceiling(
+                            &mut config,
+                            parent_thread_id,
+                            /*follow_fork_links*/ false,
+                        )
                         .await?;
                 }
             }

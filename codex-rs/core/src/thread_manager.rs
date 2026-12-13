@@ -1328,6 +1328,16 @@ impl ThreadManager {
             }
             InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
         };
+        // Captured before the child-resume gate below, which moves part of `resumed_metadata`.
+        let forked_resume_target_id = resumed_metadata
+            .as_ref()
+            .filter(|meta| {
+                !matches!(
+                    &meta.source,
+                    SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+                ) && meta.forked_from_id.is_some()
+            })
+            .map(|meta| meta.id);
         if let Some(resumed_metadata) = resumed_metadata
             && matches!(
                 &resumed_metadata.source,
@@ -1386,7 +1396,11 @@ impl ThreadManager {
 
             let Some(owner_authority) = self
                 .state
-                .apply_recorded_owner_role_security_ceiling(&mut config, parent_thread_id)
+                .apply_recorded_owner_role_security_ceiling(
+                    &mut config,
+                    parent_thread_id,
+                    /*follow_fork_links*/ false,
+                )
                 .await?
             else {
                 return Err(CodexErr::InvalidRequest(format!(
@@ -1414,6 +1428,20 @@ impl ThreadManager {
                 config.rencrow_tool_allowlist = role_config.rencrow_tool_allowlist;
                 config.rencrow_read_only = role_config.rencrow_read_only;
             }
+            crate::agent::child_config::apply_read_only_role_permissions(&mut config)
+                .map_err(CodexErr::InvalidRequest)?;
+        }
+        if let Some(forked_resume_target_id) = forked_resume_target_id {
+            // A resumed copy re-applies the recorded role ceiling from the conversation it was
+            // copied from; the caller's config stays the ceiling, so a copy of an unrestricted
+            // conversation is left untouched.
+            self.state
+                .apply_recorded_owner_role_security_ceiling(
+                    &mut config,
+                    forked_resume_target_id,
+                    /*follow_fork_links*/ true,
+                )
+                .await?;
             crate::agent::child_config::apply_read_only_role_permissions(&mut config)
                 .map_err(CodexErr::InvalidRequest)?;
         }
@@ -1682,6 +1710,10 @@ impl ThreadManager {
             InitialHistory::Forked(_) => history.forked_from_id(),
             InitialHistory::New | InitialHistory::Cleared => None,
         };
+        // A copy must not escape the role security ceiling recorded for the conversation it
+        // copies, so fork reuses the recorded-owner walk. The caller's config stays the ceiling:
+        // the walk only narrows the allowlist and ORs read-only, and an unrestricted source with
+        // no recorded role leaves it untouched.
         // Capture the live source before later startup work can unload it. Keep
         // the fork's own providers, not the source's task-bound callback.
         let instructions = self
@@ -1696,6 +1728,19 @@ impl ThreadManager {
                 options.thread_instructions_provider.clone(),
             )
             .await;
+        if let Some(source_thread_id) = source_thread_id {
+            // Runs after the live-source capture above so an unload race cannot change what the
+            // fork inherits; the ceiling itself only narrows the caller config.
+            self.state
+                .apply_recorded_owner_role_security_ceiling(
+                    &mut options.config,
+                    source_thread_id,
+                    /*follow_fork_links*/ true,
+                )
+                .await?;
+            crate::agent::child_config::apply_read_only_role_permissions(&mut options.config)
+                .map_err(CodexErr::InvalidRequest)?;
+        }
         let multi_agent_version = self
             .state
             .effective_multi_agent_version_for_spawn(
@@ -1839,18 +1884,32 @@ impl ThreadManagerState {
     /// A loaded owner already has the effective role ceiling in its config. When the owner is
     /// cold, reconstruct only the role allowlist and read-only restrictions from persisted thread
     /// metadata; ordinary config and instruction overrides remain owned by the resume caller.
+    ///
+    /// `follow_fork_links` additionally walks copy lineage (`forked_from_id`) edges and tolerates
+    /// an entry level that was never persisted; it is used by the fork entry points, where the
+    /// copied conversation is not necessarily an ownership edge.
     pub(crate) async fn apply_recorded_owner_role_security_ceiling(
         &self,
         config: &mut Config,
         owner_thread_id: ThreadId,
+        follow_fork_links: bool,
     ) -> CodexResult<Option<Arc<Config>>> {
         let mut current_owner_thread_id = Some(owner_thread_id);
         let mut visited = HashSet::new();
         let mut previous_agent_depth = None;
         let mut recorded_owner_roles = Vec::<String>::new();
         let max_owner_chain_depth = (config.agent_max_depth.max(0) as usize).saturating_add(1);
+        // Fork lineage edges do not consume agent depth, so a walk that follows them needs room
+        // for them on top of the configured ownership depth.
+        let max_walk_steps = if follow_fork_links {
+            max_owner_chain_depth.saturating_mul(4)
+        } else {
+            max_owner_chain_depth
+        };
+        let mut at_entry_level = true;
+        let mut arrived_via_fork_link = false;
 
-        for _ in 0..max_owner_chain_depth {
+        for _ in 0..max_walk_steps {
             let Some(owner_id) = current_owner_thread_id else {
                 return Ok(None);
             };
@@ -1906,6 +1965,11 @@ impl ThreadManagerState {
                         codex_protocol::error::CodexErrorDetails::ThreadNotFound(_)
                     ) =>
                 {
+                    if follow_fork_links && at_entry_level {
+                        // A fork may copy a conversation that was never persisted, so there is no
+                        // recorded role to carry; the caller's own ceiling still applies unchanged.
+                        return Ok(None);
+                    }
                     return Err(CodexErr::InvalidRequest(format!(
                         "cannot safely restore child security: owner {owner_id} is unavailable"
                     )));
@@ -1936,6 +2000,28 @@ impl ThreadManagerState {
 
             let SessionSource::SubAgent(SubAgentSource::ThreadSpawn { depth, .. }) = &owner.source
             else {
+                if follow_fork_links {
+                    let source_role = owner.source.get_agent_role();
+                    if owner.agent_role.is_some()
+                        && source_role.is_some()
+                        && owner.agent_role != source_role
+                    {
+                        return Err(CodexErr::InvalidRequest(format!(
+                            "cannot safely restore child security: owner {owner_id} has inconsistent role metadata"
+                        )));
+                    }
+                    if let Some(role_name) = owner.agent_role.or(source_role) {
+                        recorded_owner_roles.push(role_name);
+                    }
+                    // Copy lineage is not an ownership edge: keep the recorded role of this level
+                    // and continue through the conversation it was copied from.
+                    if let Some(forked_from_id) = owner.forked_from_id {
+                        current_owner_thread_id = Some(forked_from_id);
+                        at_entry_level = false;
+                        arrived_via_fork_link = true;
+                        continue;
+                    }
+                }
                 if parent_thread_id.is_some() {
                     return Err(CodexErr::InvalidRequest(format!(
                         "cannot safely restore child security: owner {owner_id} has an unsupported parent relationship"
@@ -1946,7 +2032,8 @@ impl ThreadManagerState {
             };
             if *depth <= 0
                 || *depth > config.agent_max_depth
-                || previous_agent_depth.is_some_and(|previous_depth| *depth >= previous_depth)
+                || (!arrived_via_fork_link
+                    && previous_agent_depth.is_some_and(|previous_depth| *depth >= previous_depth))
             {
                 return Err(CodexErr::InvalidRequest(format!(
                     "cannot safely restore child security: owner {owner_id} has an invalid agent depth"
@@ -1974,6 +2061,8 @@ impl ThreadManagerState {
             }
 
             current_owner_thread_id = parent_thread_id;
+            at_entry_level = false;
+            arrived_via_fork_link = false;
         }
 
         if let Some(owner_thread_id) = current_owner_thread_id {
