@@ -225,10 +225,11 @@ async fn managed_shutdown_skips_nonpersistent_threads_and_tolerates_save_failure
 ) -> Result<()> {
     let home = TempDir::new()?;
     create_config_toml(home.path(), "http://127.0.0.1:1", "never")?;
+    let child_parent_thread_id = codex_protocol::ThreadId::new();
     let source = if matches!(scenario, SnapshotScenario::Child) {
         codex_protocol::protocol::SessionSource::SubAgent(
             codex_protocol::protocol::SubAgentSource::ThreadSpawn {
-                parent_thread_id: codex_protocol::ThreadId::new(),
+                parent_thread_id: child_parent_thread_id,
                 depth: 1,
                 agent_path: None,
                 agent_nickname: None,
@@ -273,13 +274,26 @@ async fn managed_shutdown_skips_nonpersistent_threads_and_tolerates_save_failure
         )
         .await?;
     } else {
-        request(
+        let resume = request(
             &mut client,
             /*id*/ 2,
             "thread/resume",
             json!({"threadId":stored}),
         )
-        .await?;
+        .await;
+        if matches!(scenario, SnapshotScenario::Child) {
+            // The recorded owner of a child is not persisted here, so its security ceiling cannot
+            // be proven and thread/resume must reject the resume instead of loading the child.
+            let err = resume.expect_err("child resume should be rejected");
+            assert!(
+                err.to_string().contains(&format!(
+                    "cannot safely restore child security: owner {child_parent_thread_id} is unavailable"
+                )),
+                "unexpected resume error: {err}"
+            );
+        } else {
+            resume?;
+        }
     }
     let path = daemon_recovery_file_path(home.path());
     if matches!(scenario, SnapshotScenario::WriteFailure) {

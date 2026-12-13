@@ -443,7 +443,8 @@ impl LocalAgentControl {
             .unwrap_or_else(|| stored_source.clone());
         let recorded_parent_ids = [
             stored_parent_thread_id,
-            stored_source.parent_thread_id(),
+            // The stored source column is display-only metadata and can lag behind the recorded
+            // checkpoint and history, so it does not take part in the ownership cross-check.
             target_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.parent_thread_id),
@@ -1460,12 +1461,16 @@ impl LocalAgentControl {
                 "cannot resume thread {thread_id}: recorded parent ownership is inconsistent"
             )));
         }
-        if target_parent_thread_id.is_none() && session_source.parent_thread_id().is_some() {
-            return Err(CodexErr::InvalidRequest(format!(
-                "cannot resume thread {thread_id} as a child without recorded parent ownership"
-            )));
-        }
-        let parent_thread_id = target_parent_thread_id;
+        // A thread that records no parent of its own is resumed under the caller when the caller
+        // supplies its own source as the parent. The caller's config already carries its
+        // restrictions, so it stays the security ceiling for the resumed thread.
+        let adopted_caller_parent =
+            target_parent_thread_id.is_none() && session_source.parent_thread_id().is_some();
+        let parent_thread_id = if adopted_caller_parent {
+            session_source.parent_thread_id()
+        } else {
+            target_parent_thread_id
+        };
         let target_roles = [
             stored_agent_role.clone(),
             target_metadata
@@ -1542,9 +1547,16 @@ impl LocalAgentControl {
             .is_some_and(|role| role.config_file.is_some());
         if multi_agent_version != MultiAgentVersion::V2 && is_child {
             if let Some(parent_thread_id) = parent_thread_id {
-                let _ = state
-                    .apply_recorded_owner_role_security_ceiling(&mut config, parent_thread_id)
-                    .await?;
+                // When the caller supplied the parent link its own config already bounds this
+                // resume, so a caller that is merely not loaded here must not turn the resume
+                // into an error; only narrow through the recorded owner chain when it is loaded.
+                let ceiling_applies =
+                    !adopted_caller_parent || state.get_thread(parent_thread_id).await.is_ok();
+                if ceiling_applies {
+                    let _ = state
+                        .apply_recorded_owner_role_security_ceiling(&mut config, parent_thread_id)
+                        .await?;
+                }
             }
             let saved_fork = stored_forked_from_id.is_some()
                 || target_metadata

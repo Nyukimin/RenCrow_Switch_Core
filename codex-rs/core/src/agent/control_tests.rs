@@ -7440,3 +7440,230 @@ async fn resume_agent_from_rollout_skips_descendants_when_parent_resume_fails() 
         .await
         .expect("tree shutdown after partial subtree resume should succeed");
 }
+
+#[tokio::test]
+async fn resume_agent_from_rollout_adopts_the_caller_ceiling_for_unowned_thread() {
+    let (home, mut config) = test_config().await;
+    config
+        .permissions
+        .set_permission_profile(PermissionProfile::workspace_write())
+        .expect("workspace-write profile");
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+
+    let mut caller_config = harness.config.clone();
+    caller_config.rencrow_tool_allowlist =
+        Some(vec!["exec_command".to_string(), "view_image".to_string()]);
+    caller_config.rencrow_read_only = true;
+    let caller_new_thread = harness
+        .manager
+        .start_thread(StartThreadOptions::new(caller_config.clone()))
+        .await
+        .expect("start restricted caller thread");
+    let caller_thread_id = caller_new_thread.thread_id;
+
+    let target_new_thread = harness
+        .manager
+        .start_thread(StartThreadOptions::new(harness.config.clone()))
+        .await
+        .expect("start writable target thread");
+    let target_thread_id = target_new_thread.thread_id;
+    let target_profile = target_new_thread
+        .thread
+        .session
+        .new_default_turn()
+        .await
+        .permission_profile();
+    assert!(
+        target_profile
+            .file_system_sandbox_policy()
+            .entries
+            .iter()
+            .any(|entry| entry.access == codex_protocol::permissions::FileSystemAccessMode::Write),
+        "the target should record a writable entry before the resume",
+    );
+    persist_thread_for_tree_resume(&target_new_thread.thread, "target persisted").await;
+    target_new_thread
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("target thread should shut down");
+    assert!(
+        harness
+            .manager
+            .remove_thread(&target_thread_id)
+            .await
+            .is_some()
+    );
+    assert_thread_not_loaded(&harness.manager, target_thread_id).await;
+
+    let caller_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: caller_thread_id,
+        depth: 1,
+        agent_path: None,
+        agent_nickname: None,
+        agent_role: None,
+    });
+    let resumed_thread_id = harness
+        .control
+        .resume_agent_from_rollout(caller_config, target_thread_id, caller_source)
+        .await
+        .expect("a thread without recorded parent ownership should resume under the caller");
+    assert_eq!(resumed_thread_id, target_thread_id);
+
+    let resumed_thread = harness
+        .manager
+        .get_thread(target_thread_id)
+        .await
+        .expect("resumed thread should be loaded");
+    let resumed_config = resumed_thread.session.get_config().await;
+    assert!(
+        resumed_config.rencrow_read_only,
+        "the caller read-only restriction must carry over",
+    );
+    assert_eq!(
+        resumed_config.rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string(), "view_image".to_string()]),
+        "the caller tool allowlist must stay the ceiling",
+    );
+    assert_read_only_profile(
+        &resumed_thread
+            .session
+            .new_default_turn()
+            .await
+            .permission_profile(),
+    );
+}
+
+#[tokio::test]
+async fn resume_agent_from_rollout_keeps_an_unrestricted_caller_config_when_owner_is_not_loaded() {
+    let harness = AgentControlHarness::new().await;
+    let (_caller_thread_id, caller_thread) = harness.start_thread().await;
+    let (target_thread_id, target_thread) = harness.start_thread().await;
+
+    persist_thread_for_tree_resume(&target_thread, "target persisted").await;
+    target_thread
+        .shutdown_and_wait()
+        .await
+        .expect("target thread should shut down");
+    assert!(
+        harness
+            .manager
+            .remove_thread(&target_thread_id)
+            .await
+            .is_some()
+    );
+    assert_thread_not_loaded(&harness.manager, target_thread_id).await;
+
+    let caller_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: ThreadId::new(),
+        depth: 1,
+        agent_path: None,
+        agent_nickname: None,
+        agent_role: None,
+    });
+    let resumed_thread_id = harness
+        .control
+        .resume_agent_from_rollout(harness.config.clone(), target_thread_id, caller_source)
+        .await
+        .expect("an unrestricted caller should resume a thread without adding restrictions");
+    assert_eq!(resumed_thread_id, target_thread_id);
+
+    let resumed_thread = harness
+        .manager
+        .get_thread(target_thread_id)
+        .await
+        .expect("resumed thread should be loaded");
+    let resumed_config = resumed_thread.session.get_config().await;
+    let caller_config = caller_thread.session.get_config().await;
+    assert_eq!(
+        resumed_config.rencrow_read_only,
+        caller_config.rencrow_read_only
+    );
+    assert_eq!(
+        resumed_config.rencrow_tool_allowlist,
+        caller_config.rencrow_tool_allowlist
+    );
+    assert_eq!(
+        resumed_thread
+            .session
+            .new_default_turn()
+            .await
+            .permission_profile(),
+        caller_thread
+            .session
+            .new_default_turn()
+            .await
+            .permission_profile(),
+    );
+}
+
+#[tokio::test]
+async fn ensure_v2_agent_loaded_rejects_a_parent_that_differs_from_the_recorded_owner() {
+    let (home, mut config) = test_config().await;
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    let _ = config.features.enable(Feature::Sqlite);
+    let harness = AgentControlHarness::new_with_config(home, config).await;
+
+    let (_owner_thread_id, owner_thread) = harness.start_paginated_thread().await;
+    let child = spawn_v2_reload_test_child(
+        &harness.control,
+        harness.config.clone(),
+        &owner_thread,
+        "worker",
+        /*role_name*/ None,
+    )
+    .await;
+    let child_thread = harness
+        .manager
+        .get_thread(child.thread_id)
+        .await
+        .expect("child thread should exist");
+    child_thread
+        .inject_response_items(vec![assistant_message(
+            "child persisted",
+            Some(MessagePhase::FinalAnswer),
+        )])
+        .await
+        .expect("child rollout should persist");
+    child_thread
+        .shutdown_and_wait()
+        .await
+        .expect("child thread should shut down");
+    assert!(
+        harness
+            .manager
+            .remove_thread(&child.thread_id)
+            .await
+            .is_some()
+    );
+    assert_thread_not_loaded(&harness.manager, child.thread_id).await;
+
+    let sibling = spawn_v2_reload_test_child(
+        &harness.control,
+        harness.config.clone(),
+        &owner_thread,
+        "sibling",
+        /*role_name*/ None,
+    )
+    .await;
+    let sibling_thread = harness
+        .manager
+        .get_thread(sibling.thread_id)
+        .await
+        .expect("sibling thread should stay live");
+
+    let err = harness
+        .control
+        .ensure_v2_agent_loaded(
+            harness.config.clone(),
+            child.thread_id,
+            Some(sibling_thread),
+        )
+        .await
+        .expect_err("a parent that differs from the recorded owner must be rejected");
+    assert!(
+        err.to_string()
+            .contains("recorded parent ownership is inconsistent"),
+        "unexpected error: {err}",
+    );
+}
