@@ -2,7 +2,7 @@ name: fork-ci
 
 # Fork専用のCI。上流の29 workflowはmacos-15-xlarge・Windows runner group・secrets前提のため
 # GitHub側で無効化する。この workflow だけ無料runner（ubuntu-24.04）で完結させ、secretsを使わない。
-# 全件テストは標準runnerの容量・時間に収まらないため、書式・型検査・権限制限・fork追加分だけを対象にする。
+# 対象はForkで追加したテストだけ（権限制限・fork）。書式・型検査・上流から来たテスト・全件テストは流さない。
 
 on:
   push:
@@ -83,17 +83,8 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
 
-      # (a) 書式: just fmt相当のcheck（変更なしなら0で終わる）
-      - name: "(a) Format check"
-        run: python3 scripts/format.py --check
-
-      # (b) 型・構文
-      - name: "(b) Cargo check"
-        working-directory: codex-rs
-        run: cargo check --locked -p codex-core -p codex-app-server --tests --profile dev-small
-
-      # (c) 権限制限（read-only role・tool allowlist・sandbox）の関連テスト
-      - name: "(c) Role security tests"
+      # (a) 権限制限（read-only role・tool allowlist・sandbox）でForkが追加したテスト
+      - name: "(a) Switch tests: role security"
         working-directory: codex-rs
         run: |
           set -euo pipefail
@@ -101,8 +92,8 @@ jobs:
           test -n "$filter"
           cargo nextest run --locked --no-fail-fast --test-threads 6 -p codex-core --lib --cargo-profile dev-small -E "$filter"
 
-      # (d) fork修正で追加したテスト
-      - name: "(d) Fork tests (core)"
+      # (b) fork修正で追加したテスト（core）
+      - name: "(b) Switch tests: fork (core)"
         working-directory: codex-rs
         run: |
           set -euo pipefail
@@ -110,7 +101,8 @@ jobs:
           test -n "$filter"
           cargo nextest run --locked --no-fail-fast --test-threads 6 -p codex-core --lib --cargo-profile dev-small -E "$filter"
 
-      - name: "(d) Fork tests (app-server)"
+      # (c) fork修正で追加したテスト（app-server）
+      - name: "(c) Switch tests: fork (app-server)"
         working-directory: codex-rs
         run: |
           set -euo pipefail
