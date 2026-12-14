@@ -33,25 +33,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Reclaim runner disk space
-        run: |
-          set -euo pipefail
-          df -h .
-          paths=(
-            /usr/share/dotnet
-            /usr/local/share/boost
-            /usr/local/.ghcup
-            /opt/ghc
-            /usr/local/lib/android
-            "${AGENT_TOOLSDIRECTORY:-/nonexistent}/CodeQL"
-          )
-          for path in "${paths[@]}"; do
-            if [[ -d "$path" ]]; then
-              du -sh "$path" || true
-              rm -rf "$path"
-            fi
-          done
-          df -h .
+      - name: Show runner disk space
+        run: df -h .
 
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
