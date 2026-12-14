@@ -124,6 +124,7 @@ async fn explicit_escalation_prepares_exec_without_managed_network() -> anyhow::
         permissions: &permissions,
         exec_server_permissions: &permissions,
         enforce_managed_network: false,
+        read_only_role: false,
         manager: &manager,
         sandbox_cwd: &sandbox_policy_cwd,
         workspace_roots: std::slice::from_ref(&sandbox_policy_cwd),

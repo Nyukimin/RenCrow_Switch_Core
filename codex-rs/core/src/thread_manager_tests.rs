@@ -482,6 +482,402 @@ async fn thread_id_generator_does_not_replace_resumed_thread_id() {
 }
 
 #[tokio::test]
+async fn direct_cold_v1_child_resume_reapplies_role_security() {
+    let temp_dir = tempdir().expect("tempdir");
+    let mut config = test_config().await;
+    config.codex_home = temp_dir.path().join("codex-home").abs();
+    config.cwd = config.codex_home.abs();
+    std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+    config
+        .permissions
+        .set_workspace_roots(vec![config.cwd.clone()]);
+    config
+        .permissions
+        .set_permission_profile(codex_protocol::models::PermissionProfile::workspace_write())
+        .expect("set scoped workspace-write profile");
+    config.rencrow_tool_allowlist =
+        Some(vec!["exec_command".to_string(), "apply_patch".to_string()]);
+    let role_path = config.codex_home.join("reader.toml");
+    std::fs::write(
+        &role_path,
+        "rencrow_tool_allowlist = [\"exec_command\"]\nrencrow_read_only = true\n",
+    )
+    .expect("write reader role");
+    config.agent_roles.insert(
+        "reader".to_string(),
+        crate::config::AgentRoleConfig {
+            enabled: None,
+            description: None,
+            config_file: Some(role_path.to_path_buf()),
+            nickname_candidates: None,
+        },
+    );
+    let _ = config.features.enable(codex_features::Feature::Collab);
+
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let owner = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start owner thread");
+    let child = owner
+        .thread
+        .session
+        .services
+        .agent_control
+        .spawn_agent_with_metadata(
+            config.clone(),
+            vec![UserInput::Text {
+                text: "resume policy check".to_string(),
+                text_elements: Vec::new(),
+            }],
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: owner.thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("reader".to_string()),
+            })),
+            SpawnAgentOptions {
+                parent_thread_id: Some(owner.thread_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn V1 child with saved role");
+    let child_thread = manager
+        .get_thread(child.thread_id)
+        .await
+        .expect("child thread should be loaded");
+    assert_eq!(
+        child_thread.multi_agent_version(),
+        Some(MultiAgentVersion::V1)
+    );
+    child_thread.ensure_rollout_materialized().await;
+    child_thread
+        .flush_rollout()
+        .await
+        .expect("flush child rollout");
+    let rollout_path = child_thread
+        .rollout_path()
+        .expect("child rollout path should exist");
+    let rollout_history = RolloutRecorder::get_rollout_history(&rollout_path)
+        .await
+        .expect("read child rollout");
+    let history_items = rollout_history.get_rollout_items().to_vec();
+    assert!(history_items.iter().any(|item| {
+        matches!(
+            item,
+            RolloutItem::SessionMeta(meta_line)
+                if meta_line.meta.id == child.thread_id
+                    && meta_line.meta.agent_role.as_deref() == Some("reader")
+        )
+    }));
+    owner
+        .thread
+        .session
+        .services
+        .agent_control
+        .shutdown_live_agent(child.thread_id)
+        .await
+        .expect("shut down V1 child");
+    let _ = manager.remove_thread(&child.thread_id).await;
+
+    let mut resume_config = config.clone();
+    resume_config.rencrow_tool_allowlist = None;
+    resume_config.rencrow_read_only = false;
+    let resumed = manager
+        .resume_thread_with_history(
+            resume_config.clone(),
+            InitialHistory::Resumed(ResumedHistory {
+                conversation_id: child.thread_id,
+                history: Arc::new(history_items.clone()),
+                rollout_path: Some(rollout_path.clone()),
+            }),
+            Arc::clone(&manager.state.auth_manager),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        )
+        .await
+        .expect("directly resume cold V1 child");
+    let resumed_config = resumed.thread.session.get_config().await;
+    assert_eq!(
+        resumed_config.rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string()])
+    );
+    assert!(resumed_config.rencrow_read_only);
+    let effective_profile = resumed_config.permissions.effective_permission_profile();
+    let file_system_policy = effective_profile.file_system_sandbox_policy();
+    assert_eq!(
+        file_system_policy.kind,
+        codex_protocol::permissions::FileSystemSandboxKind::Restricted
+    );
+    assert!(
+        file_system_policy.entries.iter().all(|entry| {
+            entry.access != codex_protocol::permissions::FileSystemAccessMode::Write
+        })
+    );
+    assert_eq!(
+        effective_profile.network_sandbox_policy(),
+        codex_protocol::permissions::NetworkSandboxPolicy::Restricted
+    );
+
+    let owner_config = owner.thread.session.get_config().await;
+    assert_eq!(
+        owner_config.rencrow_tool_allowlist,
+        Some(vec!["exec_command".to_string(), "apply_patch".to_string()])
+    );
+    assert!(!owner_config.rencrow_read_only);
+    assert_eq!(
+        owner_config.permissions.permission_profile(),
+        &codex_protocol::models::PermissionProfile::workspace_write()
+    );
+
+    resumed
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down resumed child");
+    owner
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down owner thread");
+    let _ = manager.remove_thread(&resumed.thread_id).await;
+    let _ = manager.remove_thread(&owner.thread_id).await;
+
+    let cold_owner_error = manager
+        .resume_thread_with_history(
+            resume_config,
+            InitialHistory::Resumed(ResumedHistory {
+                conversation_id: child.thread_id,
+                history: Arc::new(history_items),
+                rollout_path: Some(rollout_path),
+            }),
+            Arc::clone(&manager.state.auth_manager),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        )
+        .await
+        .err()
+        .expect("direct resume without a live owner authority must fail closed");
+    assert!(matches!(
+        cold_owner_error.details(),
+        codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
+            if message.contains("no live owner or ancestor")
+                && message.contains("resume the owning thread first")
+    ));
+}
+
+/// The completion-aware resume entry point must apply the same recorded role security gate as
+/// the plain entry point, for both idle-resume flag values.
+#[tokio::test]
+async fn completion_resume_entry_point_reapplies_role_security() {
+    for autonomous_completion_idle_resume in [false, true] {
+        let temp_dir = tempdir().expect("tempdir");
+        let mut config = test_config().await;
+        config.codex_home = temp_dir.path().join("codex-home").abs();
+        config.cwd = config.codex_home.abs();
+        std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+        config
+            .permissions
+            .set_workspace_roots(vec![config.cwd.clone()]);
+        config
+            .permissions
+            .set_permission_profile(codex_protocol::models::PermissionProfile::workspace_write())
+            .expect("set scoped workspace-write profile");
+        config.rencrow_tool_allowlist =
+            Some(vec!["exec_command".to_string(), "apply_patch".to_string()]);
+        let role_path = config.codex_home.join("reader.toml");
+        std::fs::write(
+            &role_path,
+            "rencrow_tool_allowlist = [\"exec_command\"]\nrencrow_read_only = true\n",
+        )
+        .expect("write reader role");
+        config.agent_roles.insert(
+            "reader".to_string(),
+            crate::config::AgentRoleConfig {
+                enabled: None,
+                description: None,
+                config_file: Some(role_path.to_path_buf()),
+                nickname_candidates: None,
+            },
+        );
+        let _ = config.features.enable(codex_features::Feature::Collab);
+
+        let manager = ThreadManager::with_models_provider_and_home_for_tests(
+            CodexAuth::from_api_key("dummy"),
+            config.model_provider.clone(),
+            config.codex_home.to_path_buf(),
+            Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        );
+        let owner = manager
+            .start_thread(StartThreadOptions::new(config.clone()))
+            .await
+            .expect("start owner thread");
+        let child = owner
+            .thread
+            .session
+            .services
+            .agent_control
+            .spawn_agent_with_metadata(
+                config.clone(),
+                vec![UserInput::Text {
+                    text: "resume policy check".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                    parent_thread_id: owner.thread_id,
+                    depth: 1,
+                    agent_path: None,
+                    agent_nickname: None,
+                    agent_role: Some("reader".to_string()),
+                })),
+                SpawnAgentOptions {
+                    parent_thread_id: Some(owner.thread_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("spawn V1 child with saved role");
+        let child_thread = manager
+            .get_thread(child.thread_id)
+            .await
+            .expect("child thread should be loaded");
+        assert_eq!(
+            child_thread.multi_agent_version(),
+            Some(MultiAgentVersion::V1)
+        );
+        child_thread.ensure_rollout_materialized().await;
+        child_thread
+            .flush_rollout()
+            .await
+            .expect("flush child rollout");
+        let rollout_path = child_thread
+            .rollout_path()
+            .expect("child rollout path should exist");
+        let rollout_history = RolloutRecorder::get_rollout_history(&rollout_path)
+            .await
+            .expect("read child rollout");
+        let history_items = rollout_history.get_rollout_items().to_vec();
+        assert!(history_items.iter().any(|item| {
+            matches!(
+                item,
+                RolloutItem::SessionMeta(meta_line)
+                    if meta_line.meta.id == child.thread_id
+                        && meta_line.meta.agent_role.as_deref() == Some("reader")
+            )
+        }));
+        owner
+            .thread
+            .session
+            .services
+            .agent_control
+            .shutdown_live_agent(child.thread_id)
+            .await
+            .expect("shut down V1 child");
+        let _ = manager.remove_thread(&child.thread_id).await;
+
+        let mut resume_config = config.clone();
+        resume_config.rencrow_tool_allowlist = None;
+        resume_config.rencrow_read_only = false;
+        let resumed = manager
+            .resume_thread_with_history_for_completion(
+                resume_config.clone(),
+                InitialHistory::Resumed(ResumedHistory {
+                    conversation_id: child.thread_id,
+                    history: Arc::new(history_items.clone()),
+                    rollout_path: Some(rollout_path.clone()),
+                }),
+                Arc::clone(&manager.state.auth_manager),
+                /*parent_trace*/ None,
+                ClientMcpExtensions::default(),
+                autonomous_completion_idle_resume,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "resume through the completion entry point must restore role security \
+                     (idle_resume={autonomous_completion_idle_resume}): {err}"
+                )
+            });
+        let resumed_config = resumed.thread.session.get_config().await;
+        assert_eq!(
+            resumed_config.rencrow_tool_allowlist,
+            Some(vec!["exec_command".to_string()]),
+            "idle_resume={autonomous_completion_idle_resume}"
+        );
+        assert!(
+            resumed_config.rencrow_read_only,
+            "idle_resume={autonomous_completion_idle_resume}"
+        );
+        let effective_profile = resumed_config.permissions.effective_permission_profile();
+        let file_system_policy = effective_profile.file_system_sandbox_policy();
+        assert_eq!(
+            file_system_policy.kind,
+            codex_protocol::permissions::FileSystemSandboxKind::Restricted,
+            "idle_resume={autonomous_completion_idle_resume}"
+        );
+        assert!(
+            file_system_policy.entries.iter().all(|entry| {
+                entry.access != codex_protocol::permissions::FileSystemAccessMode::Write
+            }),
+            "idle_resume={autonomous_completion_idle_resume}"
+        );
+        assert_eq!(
+            effective_profile.network_sandbox_policy(),
+            codex_protocol::permissions::NetworkSandboxPolicy::Restricted,
+            "idle_resume={autonomous_completion_idle_resume}"
+        );
+
+        resumed
+            .thread
+            .shutdown_and_wait()
+            .await
+            .expect("shut down resumed child");
+        owner
+            .thread
+            .shutdown_and_wait()
+            .await
+            .expect("shut down owner thread");
+        let _ = manager.remove_thread(&resumed.thread_id).await;
+        let _ = manager.remove_thread(&owner.thread_id).await;
+
+        let cold_owner_error = manager
+            .resume_thread_with_history_for_completion(
+                resume_config,
+                InitialHistory::Resumed(ResumedHistory {
+                    conversation_id: child.thread_id,
+                    history: Arc::new(history_items),
+                    rollout_path: Some(rollout_path),
+                }),
+                Arc::clone(&manager.state.auth_manager),
+                /*parent_trace*/ None,
+                ClientMcpExtensions::default(),
+                autonomous_completion_idle_resume,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!(
+                    "resume through the completion entry point must fail closed without a live \
+                     owner (idle_resume={autonomous_completion_idle_resume})"
+                )
+            });
+        assert!(matches!(
+            cold_owner_error.details(),
+            codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
+                if message.contains("no live owner or ancestor")
+                    && message.contains("resume the owning thread first")
+        ));
+    }
+}
+
+#[tokio::test]
 async fn child_session_inherits_client_mcp_extensions() {
     let temp_dir = tempdir().expect("tempdir");
     let mut config = test_config().await;
@@ -3247,4 +3643,414 @@ async fn interrupted_fork_snapshot_uses_persisted_mid_turn_history_without_live_
             .count(),
         1,
     );
+}
+
+// --- fork inherits the recorded role security ceiling ---
+
+async fn role_ceiling_config(temp_dir: &tempfile::TempDir, role_toml: &str) -> Config {
+    let mut config = test_config().await;
+    config.codex_home = temp_dir.path().join("codex-home").abs();
+    config.cwd = config.codex_home.abs();
+    std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+    config
+        .permissions
+        .set_workspace_roots(vec![config.cwd.clone()]);
+    config
+        .permissions
+        .set_permission_profile(codex_protocol::models::PermissionProfile::workspace_write())
+        .expect("set scoped workspace-write profile");
+    let role_path = config.codex_home.join("reader.toml");
+    std::fs::write(&role_path, role_toml).expect("write reader role");
+    config.agent_roles.insert(
+        "reader".to_string(),
+        crate::config::AgentRoleConfig {
+            enabled: None,
+            description: None,
+            config_file: Some(role_path.to_path_buf()),
+            nickname_candidates: None,
+        },
+    );
+    let _ = config.features.enable(codex_features::Feature::Collab);
+    config
+}
+
+fn role_ceiling_manager(config: &Config) -> ThreadManager {
+    ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    )
+}
+
+async fn role_ceiling_spawn_role_child(
+    manager: &ThreadManager,
+    owner_thread_id: ThreadId,
+    config: &Config,
+) -> ThreadId {
+    let owner = manager
+        .get_thread(owner_thread_id)
+        .await
+        .expect("owner thread should be loaded");
+    // The production spawn path resolves the role into the child config before spawning, so a
+    // live child already carries its ceiling; mirror that here instead of relying on the
+    // SessionSource metadata alone.
+    let mut child_config = config.clone();
+    crate::agent::role::apply_role_to_config(&mut child_config, Some("reader"))
+        .await
+        .expect("role applies to the child config");
+    crate::agent::child_config::apply_read_only_role_permissions(&mut child_config)
+        .expect("role permissions apply to the child config");
+    let child = owner
+        .session
+        .services
+        .agent_control
+        .spawn_agent_with_metadata(
+            child_config,
+            vec![UserInput::Text {
+                text: "role ceiling check".to_string(),
+                text_elements: Vec::new(),
+            }],
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: owner_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("reader".to_string()),
+            })),
+            SpawnAgentOptions {
+                parent_thread_id: Some(owner_thread_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn role child");
+    child.thread_id
+}
+
+async fn role_ceiling_flushed_history(
+    manager: &ThreadManager,
+    thread_id: ThreadId,
+) -> (Vec<RolloutItem>, std::path::PathBuf) {
+    let thread = manager
+        .get_thread(thread_id)
+        .await
+        .expect("thread should be loaded");
+    thread.ensure_rollout_materialized().await;
+    thread.flush_rollout().await.expect("flush rollout");
+    let rollout_path = thread.rollout_path().expect("rollout path should exist");
+    let history = RolloutRecorder::get_rollout_history(&rollout_path)
+        .await
+        .expect("read rollout history");
+    (history.get_rollout_items().to_vec(), rollout_path)
+}
+
+async fn role_ceiling_fork(
+    manager: &ThreadManager,
+    source_thread_id: ThreadId,
+    items: Vec<RolloutItem>,
+    rollout_path: Option<std::path::PathBuf>,
+    caller_config: Config,
+) -> NewThread {
+    manager
+        .fork_thread_from_history(
+            ForkSnapshot::Interrupted,
+            StartThreadOptions::new(caller_config),
+            InitialHistory::Resumed(ResumedHistory {
+                conversation_id: source_thread_id,
+                history: Arc::new(items),
+                rollout_path,
+            }),
+        )
+        .await
+        .expect("fork source conversation")
+}
+
+fn assert_role_ceiling(
+    config: &Config,
+    expected_allowlist: Option<Vec<&str>>,
+    expected_read_only: bool,
+) {
+    let expected_allowlist: Option<Vec<String>> =
+        expected_allowlist.map(|allowlist| allowlist.into_iter().map(str::to_string).collect());
+    assert_eq!(config.rencrow_tool_allowlist, expected_allowlist);
+    assert_eq!(config.rencrow_read_only, expected_read_only);
+    if expected_read_only {
+        let effective_profile = config.permissions.effective_permission_profile();
+        let file_system_policy = effective_profile.file_system_sandbox_policy();
+        assert_eq!(
+            file_system_policy.kind,
+            codex_protocol::permissions::FileSystemSandboxKind::Restricted
+        );
+        assert!(
+            file_system_policy
+                .entries
+                .iter()
+                .all(|entry| entry.access
+                    != codex_protocol::permissions::FileSystemAccessMode::Write)
+        );
+        assert_eq!(
+            effective_profile.network_sandbox_policy(),
+            codex_protocol::permissions::NetworkSandboxPolicy::Restricted
+        );
+    }
+}
+
+#[tokio::test]
+async fn fork_applies_the_role_ceiling_recorded_for_the_source_thread() {
+    let temp_dir = tempdir().expect("tempdir");
+    let config = role_ceiling_config(
+        &temp_dir,
+        "rencrow_tool_allowlist = [\"exec_command\", \"apply_patch\"]\nrencrow_read_only = true\n",
+    )
+    .await;
+    let manager = role_ceiling_manager(&config);
+    let owner = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start owner thread");
+    let child_thread_id = role_ceiling_spawn_role_child(&manager, owner.thread_id, &config).await;
+
+    let forked =
+        role_ceiling_fork(&manager, child_thread_id, Vec::new(), None, config.clone()).await;
+    let forked_config = forked.thread.session.get_config().await;
+    assert_role_ceiling(
+        &forked_config,
+        Some(vec!["exec_command", "apply_patch"]),
+        /*expected_read_only*/ true,
+    );
+
+    forked
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down forked thread");
+    owner
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down owner thread");
+}
+
+#[tokio::test]
+async fn fork_of_a_cold_copy_keeps_the_role_ceiling_of_the_original_thread() {
+    let temp_dir = tempdir().expect("tempdir");
+    let config = role_ceiling_config(
+        &temp_dir,
+        "rencrow_tool_allowlist = [\"exec_command\"]\nrencrow_read_only = true\n",
+    )
+    .await;
+    let manager = role_ceiling_manager(&config);
+    let owner = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start owner thread");
+    let child_thread_id = role_ceiling_spawn_role_child(&manager, owner.thread_id, &config).await;
+    let (child_history, child_rollout_path) =
+        role_ceiling_flushed_history(&manager, child_thread_id).await;
+    manager.remove_thread(&child_thread_id).await;
+
+    let fork_one = role_ceiling_fork(
+        &manager,
+        child_thread_id,
+        child_history,
+        Some(child_rollout_path),
+        config.clone(),
+    )
+    .await;
+    let fork_one_config = fork_one.thread.session.get_config().await;
+    assert_role_ceiling(
+        &fork_one_config,
+        Some(vec!["exec_command"]),
+        /*expected_read_only*/ true,
+    );
+    let (fork_one_history, fork_one_rollout_path) =
+        role_ceiling_flushed_history(&manager, fork_one.thread_id).await;
+    manager.remove_thread(&fork_one.thread_id).await;
+
+    let fork_two = role_ceiling_fork(
+        &manager,
+        fork_one.thread_id,
+        fork_one_history,
+        Some(fork_one_rollout_path),
+        config.clone(),
+    )
+    .await;
+    let fork_two_config = fork_two.thread.session.get_config().await;
+    assert_role_ceiling(
+        &fork_two_config,
+        Some(vec!["exec_command"]),
+        /*expected_read_only*/ true,
+    );
+
+    fork_two
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down second fork");
+    fork_one
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down first fork");
+    owner
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down owner thread");
+}
+
+#[tokio::test]
+async fn fork_of_an_unrestricted_conversation_keeps_the_caller_config() {
+    let temp_dir = tempdir().expect("tempdir");
+    let config = role_ceiling_config(
+        &temp_dir,
+        "rencrow_tool_allowlist = [\"exec_command\"]\nrencrow_read_only = true\n",
+    )
+    .await;
+    let manager = role_ceiling_manager(&config);
+    let source = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start unrestricted source");
+
+    let forked =
+        role_ceiling_fork(&manager, source.thread_id, Vec::new(), None, config.clone()).await;
+    let forked_config = forked.thread.session.get_config().await;
+    assert_role_ceiling(
+        &forked_config,
+        /*expected_allowlist*/ None,
+        /*expected_read_only*/ false,
+    );
+    assert_eq!(
+        forked_config.permissions.permission_profile(),
+        &codex_protocol::models::PermissionProfile::workspace_write()
+    );
+
+    forked
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down forked thread");
+    source
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down source thread");
+}
+
+#[tokio::test]
+async fn fork_keeps_a_stricter_caller_tool_allowlist_than_the_recorded_role() {
+    let temp_dir = tempdir().expect("tempdir");
+    let config = role_ceiling_config(
+        &temp_dir,
+        "rencrow_tool_allowlist = [\"exec_command\", \"apply_patch\"]\nrencrow_read_only = false\n",
+    )
+    .await;
+    let manager = role_ceiling_manager(&config);
+    let owner = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start owner thread");
+    let child_thread_id = role_ceiling_spawn_role_child(&manager, owner.thread_id, &config).await;
+
+    let mut caller_config = config.clone();
+    caller_config.rencrow_tool_allowlist = Some(vec!["exec_command".to_string()]);
+    let forked =
+        role_ceiling_fork(&manager, child_thread_id, Vec::new(), None, caller_config).await;
+    let forked_config = forked.thread.session.get_config().await;
+    assert_role_ceiling(
+        &forked_config,
+        Some(vec!["exec_command"]),
+        /*expected_read_only*/ false,
+    );
+
+    forked
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down forked thread");
+    owner
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down owner thread");
+}
+
+#[tokio::test]
+async fn resuming_a_cold_copy_keeps_the_role_ceiling_recorded_for_the_original_thread() {
+    let temp_dir = tempdir().expect("tempdir");
+    let config = role_ceiling_config(
+        &temp_dir,
+        "rencrow_tool_allowlist = [\"exec_command\"]\nrencrow_read_only = true\n",
+    )
+    .await;
+    let manager = role_ceiling_manager(&config);
+    let owner = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start owner thread");
+    let child_thread_id = role_ceiling_spawn_role_child(&manager, owner.thread_id, &config).await;
+    let (child_history, child_rollout_path) =
+        role_ceiling_flushed_history(&manager, child_thread_id).await;
+
+    let forked = role_ceiling_fork(
+        &manager,
+        child_thread_id,
+        child_history,
+        Some(child_rollout_path),
+        config.clone(),
+    )
+    .await;
+    let forked_config = forked.thread.session.get_config().await;
+    assert_role_ceiling(
+        &forked_config,
+        Some(vec!["exec_command"]),
+        /*expected_read_only*/ true,
+    );
+    let (forked_history, forked_rollout_path) =
+        role_ceiling_flushed_history(&manager, forked.thread_id).await;
+    // Shut the copy down before resuming it so the resume really reads the persisted metadata
+    // and the thread store writer for the copy is released.
+    forked
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down forked thread");
+    manager.remove_thread(&forked.thread_id).await;
+
+    let mut resume_config = config.clone();
+    resume_config.rencrow_tool_allowlist = None;
+    resume_config.rencrow_read_only = false;
+    let resumed = manager
+        .resume_thread_with_history(
+            resume_config,
+            InitialHistory::Resumed(ResumedHistory {
+                conversation_id: forked.thread_id,
+                history: Arc::new(forked_history),
+                rollout_path: Some(forked_rollout_path),
+            }),
+            Arc::clone(&manager.state.auth_manager),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        )
+        .await
+        .expect("resume cold copy");
+    let resumed_config = resumed.thread.session.get_config().await;
+    assert_role_ceiling(
+        &resumed_config,
+        Some(vec!["exec_command"]),
+        /*expected_read_only*/ true,
+    );
+
+    resumed
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down resumed copy");
+    owner
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down owner thread");
 }

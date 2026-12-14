@@ -1,7 +1,10 @@
 // Modified by RenCrow Switch Core, 2026-09-22: handle durable compaction markers.
 use super::residency::is_v2_resident_session_source;
 use super::*;
+use crate::agent::child_config::apply_read_only_role_permissions;
 use crate::agent::child_config::build_agent_resume_config;
+use crate::agent::role::DEFAULT_ROLE_NAME;
+use crate::agent::role::apply_role_security_to_config;
 use crate::agent::role::apply_role_to_config;
 use crate::agent::types::AgentMetadata;
 use crate::agent::types::LiveAgent;
@@ -47,6 +50,36 @@ struct SpawnAgentThreadInheritance {
 enum SpawnInitialInput {
     UserInput(Vec<UserInput>),
     InterAgentCommunication(InterAgentCommunication, AgentCommunicationContext),
+}
+
+struct ResumedTargetMetadata {
+    source: SessionSource,
+    parent_thread_id: Option<ThreadId>,
+    agent_role: Option<String>,
+    forked_from_id: Option<ThreadId>,
+}
+
+fn resumed_target_metadata(
+    initial_history: &InitialHistory,
+    thread_id: ThreadId,
+) -> Option<ResumedTargetMetadata> {
+    let InitialHistory::Resumed(resumed) = initial_history else {
+        return None;
+    };
+    if resumed.conversation_id != thread_id {
+        return None;
+    }
+    resumed.history.iter().rev().find_map(|item| {
+        let RolloutItem::SessionMeta(meta_line) = item else {
+            return None;
+        };
+        (meta_line.meta.id == thread_id).then(|| ResumedTargetMetadata {
+            source: meta_line.meta.source.clone(),
+            parent_thread_id: meta_line.meta.parent_thread_id,
+            agent_role: meta_line.meta.agent_role.clone(),
+            forked_from_id: meta_line.meta.forked_from_id,
+        })
+    })
 }
 
 fn default_agent_nickname_list() -> Vec<&'static str> {
@@ -388,8 +421,10 @@ impl LocalAgentControl {
         let stored_model = stored_thread.model.clone();
         let stored_model_provider = stored_thread.model_provider.clone();
         let stored_reasoning_effort = stored_thread.reasoning_effort.clone();
+        let stored_agent_role = stored_thread.agent_role.clone();
         let stored_source = stored_thread.source.clone();
         let stored_parent_thread_id = stored_thread.parent_thread_id;
+        let stored_forked_from_id = stored_thread.forked_from_id;
         let history = load_agent_model_context(&state, thread_id, stored_thread.history_mode)
             .await?
             .ok_or(CodexErr::ThreadNotFound(thread_id))?;
@@ -401,13 +436,62 @@ impl LocalAgentControl {
         if initial_history.get_multi_agent_version() != Some(MultiAgentVersion::V2) {
             return Err(CodexErr::ThreadNotFound(thread_id));
         }
-        let (session_source, _) = initial_history
-            .get_resumed_session_sources()
-            .unwrap_or((stored_source, None));
+        let target_metadata = resumed_target_metadata(&initial_history, thread_id);
+        let history_source = target_metadata
+            .as_ref()
+            .map(|metadata| metadata.source.clone())
+            .unwrap_or_else(|| stored_source.clone());
+        let recorded_parent_ids = [
+            stored_parent_thread_id,
+            // The stored source column is display-only metadata and can lag behind the recorded
+            // checkpoint and history, so it does not take part in the ownership cross-check.
+            target_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.parent_thread_id),
+            history_source.parent_thread_id(),
+        ];
+        let mut recorded_parent_ids = recorded_parent_ids.into_iter().flatten();
+        let parent_thread_id = recorded_parent_ids.next();
+        if recorded_parent_ids.any(|recorded_parent| Some(recorded_parent) != parent_thread_id) {
+            return Err(CodexErr::InvalidRequest(format!(
+                "cannot resume multi-agent v2 child {thread_id}: recorded parent ownership is inconsistent"
+            )));
+        }
+        if owner_thread_id.is_some_and(|owner| Some(owner) != parent_thread_id) {
+            return Err(CodexErr::InvalidRequest(format!(
+                "cannot resume multi-agent v2 child {thread_id}: recorded parent ownership is inconsistent"
+            )));
+        }
+        let parent_thread_id = owner_thread_id.or(parent_thread_id);
+        let recorded_roles = [
+            stored_agent_role.clone(),
+            target_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.agent_role.clone()),
+            stored_source.get_agent_role(),
+            history_source.get_agent_role(),
+        ];
+        let mut recorded_roles = recorded_roles.into_iter().flatten();
+        let recorded_role_name = recorded_roles.next();
+        if recorded_roles
+            .any(|recorded_role| Some(recorded_role.as_str()) != recorded_role_name.as_deref())
+        {
+            return Err(CodexErr::InvalidRequest(format!(
+                "cannot resume multi-agent v2 child {thread_id}: recorded role metadata is inconsistent"
+            )));
+        }
+        let session_source = if history_source.parent_thread_id() == parent_thread_id {
+            history_source
+        } else if stored_source.parent_thread_id() == parent_thread_id {
+            stored_source
+        } else {
+            history_source
+        };
         if let Some(parent_thread_id) = owner_thread_id {
             if session_source.parent_thread_id() != Some(parent_thread_id)
-                || initial_history
-                    .get_resumed_parent_thread_id()
+                || target_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.parent_thread_id)
                     .is_some_and(|recorded_parent| recorded_parent != parent_thread_id)
                 || stored_parent_thread_id
                     .is_some_and(|recorded_parent| recorded_parent != parent_thread_id)
@@ -437,7 +521,23 @@ impl LocalAgentControl {
             None
         };
         config.model_reasoning_effort = stored_reasoning_effort;
-        if let Some(role_name) = session_source.get_agent_role() {
+        if owner_thread_id.is_none()
+            && let Some(parent_thread_id) = parent_thread_id.as_ref()
+        {
+            let _ = state
+                .apply_recorded_owner_role_security_ceiling(
+                    &mut config,
+                    parent_thread_id.clone(),
+                    /*follow_fork_links*/ false,
+                )
+                .await?;
+        }
+        let is_child = parent_thread_id.is_some();
+        let implicit_default_role = config
+            .agent_roles
+            .get(DEFAULT_ROLE_NAME)
+            .is_some_and(|role| role.config_file.is_some());
+        if let Some(role_name) = recorded_role_name.as_deref() {
             let runtime_approval_policy = config.permissions.approval_policy.value();
             let runtime_approvals_reviewer = config.approvals_reviewer;
             let runtime_cwd = config.cwd.clone();
@@ -486,6 +586,17 @@ impl LocalAgentControl {
                         CodexErr::InvalidRequest(format!("permission_profile is invalid: {err}"))
                     })?;
             }
+        } else if is_child
+            && stored_forked_from_id.is_none()
+            && target_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.forked_from_id)
+                .is_none()
+            && implicit_default_role
+        {
+            apply_role_security_to_config(&mut config, Some(DEFAULT_ROLE_NAME))
+                .await
+                .map_err(CodexErr::InvalidRequest)?;
         }
         config.service_tier = self.root_service_tier();
         if let Some(model) = stored_model {
@@ -503,9 +614,7 @@ impl LocalAgentControl {
                 })?;
             config.model_provider_id = stored_model_provider;
         }
-        let parent_thread_id = owner_thread_id
-            .or_else(|| initial_history.get_resumed_parent_thread_id())
-            .or(stored_parent_thread_id);
+        apply_read_only_role_permissions(&mut config).map_err(CodexErr::InvalidRequest)?;
         let (inherited_environments, inherited_exec_policy, client_mcp_extensions) = if let Some(
             (parent, parent_environments),
         ) =
@@ -538,10 +647,17 @@ impl LocalAgentControl {
                             invalid_environment("no longer matches a ready parent environment")
                         })?;
                     let owner_config = owner_environment.config();
+                    let bounded_owner_config = if config.rencrow_read_only {
+                        crate::agent::rencrow_read_only::read_only_environment_config(owner_config)
+                            .map_err(|err| invalid_environment(&err))?
+                    } else {
+                        owner_config.clone()
+                    };
                     let child_config = match &selection.config {
                         EnvironmentConfigState::FromThread => {
                             // Pin current owner authority instead of re-inferring child settings.
-                            selection.config = EnvironmentConfigState::Ready(owner_config.clone());
+                            selection.config =
+                                EnvironmentConfigState::Ready(bounded_owner_config.clone());
                             continue;
                         }
                         EnvironmentConfigState::Ready(config) => config,
@@ -550,13 +666,14 @@ impl LocalAgentControl {
                         }
                     };
                     let mut bounded_config = child_config.clone();
-                    bounded_config.permission_profile = owner_config.permission_profile.clone();
-                    if bounded_config != *owner_config {
+                    bounded_config.permission_profile =
+                        bounded_owner_config.permission_profile.clone();
+                    if bounded_config != bounded_owner_config {
                         return Err(invalid_environment(
                             "configuration differs from the current parent",
                         ));
                     }
-                    if child_config.permission_profile == owner_config.permission_profile {
+                    if child_config.permission_profile == bounded_owner_config.permission_profile {
                         continue;
                     }
                     if owner_environment.environment.is_remote() {
@@ -1306,10 +1423,13 @@ impl LocalAgentControl {
             .transpose()
             .map_err(|err| CodexErr::InvalidRequest(format!("invalid stored agent path: {err}")))?;
         let resumed_agent_nickname = stored_thread.agent_nickname.clone();
-        let resumed_agent_role = stored_thread.agent_role.clone();
+        let stored_parent_thread_id = stored_thread.parent_thread_id;
+        let stored_agent_role = stored_thread.agent_role.clone();
+        let stored_source = stored_thread.source.clone();
+        let stored_forked_from_id = stored_thread.forked_from_id;
         crate::agent::child_config::restore_recorded_agent_config(
             &mut config,
-            resumed_agent_role.as_deref(),
+            stored_agent_role.as_deref(),
             stored_thread.model.as_deref(),
             &stored_thread.model_provider,
             stored_thread.reasoning_effort,
@@ -1324,7 +1444,92 @@ impl LocalAgentControl {
             history: Arc::new(history),
             rollout_path: stored_thread.rollout_path,
         });
-        let parent_thread_id = stored_thread.parent_thread_id;
+        let target_metadata = resumed_target_metadata(&initial_history, thread_id);
+        let history_source = target_metadata
+            .as_ref()
+            .map(|metadata| metadata.source.clone())
+            .unwrap_or_else(|| stored_source.clone());
+        let target_parent_ids = [
+            stored_parent_thread_id,
+            stored_source.parent_thread_id(),
+            target_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.parent_thread_id),
+            history_source.parent_thread_id(),
+        ];
+        let mut target_parent_ids = target_parent_ids.into_iter().flatten();
+        let target_parent_thread_id = target_parent_ids.next();
+        if target_parent_ids.any(|recorded_parent| Some(recorded_parent) != target_parent_thread_id)
+        {
+            return Err(CodexErr::InvalidRequest(format!(
+                "cannot resume thread {thread_id}: recorded parent ownership is inconsistent"
+            )));
+        }
+        // A thread that records no parent of its own is resumed under the caller when the caller
+        // supplies its own source as the parent. The caller's config already carries its
+        // restrictions, so it stays the security ceiling for the resumed thread.
+        let adopted_caller_parent =
+            target_parent_thread_id.is_none() && session_source.parent_thread_id().is_some();
+        let parent_thread_id = if adopted_caller_parent {
+            session_source.parent_thread_id()
+        } else {
+            target_parent_thread_id
+        };
+        let target_roles = [
+            stored_agent_role.clone(),
+            target_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.agent_role.clone()),
+            stored_source.get_agent_role(),
+            history_source.get_agent_role(),
+        ];
+        let mut target_roles = target_roles.into_iter().flatten();
+        let target_agent_role = target_roles.next();
+        if target_roles
+            .any(|recorded_role| Some(recorded_role.as_str()) != target_agent_role.as_deref())
+        {
+            return Err(CodexErr::InvalidRequest(format!(
+                "cannot resume thread {thread_id}: recorded role metadata is inconsistent"
+            )));
+        }
+        let resumed_agent_role = target_agent_role;
+        let source_for_resume = if target_parent_thread_id.is_some()
+            && history_source.parent_thread_id() == target_parent_thread_id
+        {
+            history_source
+        } else if target_parent_thread_id.is_some()
+            && stored_source.parent_thread_id() == target_parent_thread_id
+        {
+            stored_source
+        } else if target_parent_thread_id.is_some() {
+            return Err(CodexErr::InvalidRequest(format!(
+                "cannot resume thread {thread_id}: recorded parent source is inconsistent"
+            )));
+        } else {
+            history_source
+        };
+        let session_source = match source_for_resume {
+            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                depth,
+                agent_path,
+                agent_nickname,
+                ..
+            }) => {
+                let Some(parent_thread_id) = parent_thread_id else {
+                    return Err(CodexErr::InvalidRequest(format!(
+                        "cannot resume thread {thread_id}: thread-spawn source has no recorded parent"
+                    )));
+                };
+                SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                    parent_thread_id,
+                    depth,
+                    agent_path,
+                    agent_nickname,
+                    agent_role: resumed_agent_role.clone(),
+                })
+            }
+            source => source,
+        };
         let multi_agent_version = state
             .effective_multi_agent_version_for_spawn(
                 &initial_history,
@@ -1334,6 +1539,48 @@ impl LocalAgentControl {
                 &config,
             )
             .await;
+        let is_child = parent_thread_id.is_some();
+        if multi_agent_version == MultiAgentVersion::V2 && is_child {
+            return Err(CodexErr::InvalidRequest(format!(
+                "cannot resume multi-agent v2 child {thread_id} through the v1 rollout route"
+            )));
+        }
+        let implicit_default_role = config
+            .agent_roles
+            .get(DEFAULT_ROLE_NAME)
+            .is_some_and(|role| role.config_file.is_some());
+        if multi_agent_version != MultiAgentVersion::V2 && is_child {
+            if let Some(parent_thread_id) = parent_thread_id {
+                // When the caller supplied the parent link its own config already bounds this
+                // resume, so a caller that is merely not loaded here must not turn the resume
+                // into an error; only narrow through the recorded owner chain when it is loaded.
+                let ceiling_applies =
+                    !adopted_caller_parent || state.get_thread(parent_thread_id).await.is_ok();
+                if ceiling_applies {
+                    let _ = state
+                        .apply_recorded_owner_role_security_ceiling(
+                            &mut config,
+                            parent_thread_id,
+                            /*follow_fork_links*/ false,
+                        )
+                        .await?;
+                }
+            }
+            let saved_fork = stored_forked_from_id.is_some()
+                || target_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.forked_from_id)
+                    .is_some();
+            let role_name = resumed_agent_role
+                .as_deref()
+                .or_else(|| (!saved_fork && implicit_default_role).then_some(DEFAULT_ROLE_NAME));
+            if let Some(role_name) = role_name {
+                apply_role_security_to_config(&mut config, Some(role_name))
+                    .await
+                    .map_err(CodexErr::InvalidRequest)?;
+            }
+            apply_read_only_role_permissions(&mut config).map_err(CodexErr::InvalidRequest)?;
+        }
         let agent_max_threads = config.effective_agent_max_threads(multi_agent_version);
         let mut reservation = self.state.reserve_spawn_slot(agent_max_threads)?;
         let (session_source, agent_metadata) = match session_source {

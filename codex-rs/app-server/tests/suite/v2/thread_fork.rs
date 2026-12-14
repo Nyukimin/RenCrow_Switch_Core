@@ -2692,3 +2692,84 @@ async fn pathless_ephemeral_thread_rejects_codex_home_path_after_reload() -> Res
 
     Ok(())
 }
+
+#[tokio::test]
+async fn thread_fork_applies_the_role_ceiling_recorded_for_the_source_thread() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join("reader.toml"),
+        "rencrow_tool_allowlist = [\"exec_command\"]\nrencrow_read_only = true\n",
+    )?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config("default_permissions = \":danger-full-access\"")
+        .with_extra_config(
+            "[agents.reader]\ndescription = \"read only role\"\nconfig_file = \"./reader.toml\"",
+        )
+        .write(codex_home.path())?;
+
+    let unrestricted_thread_id =
+        ThreadId::from_string(&app_test_support::create_fake_rollout_with_source(
+            codex_home.path(),
+            "2026-09-01T12-00-00",
+            "2026-09-01T12:00:00Z",
+            "unrestricted parent",
+            Some("mock_provider"),
+            /*git_info*/ None,
+            codex_protocol::protocol::SessionSource::Cli,
+        )?)?;
+    let role_child_thread_id =
+        ThreadId::from_string(&app_test_support::create_fake_parented_rollout_with_source(
+            codex_home.path(),
+            "2026-09-01T12-00-01",
+            "2026-09-01T12:00:01Z",
+            "role child",
+            Some("mock_provider"),
+            /*git_info*/ None,
+            codex_protocol::protocol::SessionSource::SubAgent(
+                codex_protocol::protocol::SubAgentSource::ThreadSpawn {
+                    parent_thread_id: unrestricted_thread_id,
+                    depth: 1,
+                    agent_path: None,
+                    agent_nickname: None,
+                    agent_role: Some("reader".to_string()),
+                },
+            ),
+            codex_protocol::SessionId::new(),
+            unrestricted_thread_id,
+        )?)?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: role_child_thread_id.to_string(),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadForkResponse { sandbox, .. } =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
+    assert!(
+        matches!(sandbox, SandboxPolicy::ReadOnly { .. }),
+        "fork of a role child must keep the recorded read-only ceiling, got {sandbox:?}"
+    );
+
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: unrestricted_thread_id.to_string(),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadForkResponse { sandbox, .. } =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
+    assert!(
+        matches!(sandbox, SandboxPolicy::DangerFullAccess),
+        "fork of an unrestricted conversation must keep the caller permissions, got {sandbox:?}"
+    );
+
+    Ok(())
+}

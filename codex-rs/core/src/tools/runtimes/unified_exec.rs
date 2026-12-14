@@ -113,6 +113,17 @@ pub struct UnifiedExecRuntime<'a> {
     completion_owner: Option<Arc<UnifiedExecCompletionOwner>>,
 }
 
+fn shell_mode_for_role(
+    configured_shell_mode: &UnifiedExecShellMode,
+    read_only_role: bool,
+) -> UnifiedExecShellMode {
+    if read_only_role {
+        UnifiedExecShellMode::Direct
+    } else {
+        configured_shell_mode.clone()
+    }
+}
+
 pub(crate) struct UnifiedExecAttempt {
     pub(crate) process: StartupProcessGuard,
     pub(crate) metrics_sidecar: Option<SharedPluginMetricsSidecar>,
@@ -275,6 +286,8 @@ impl<'a> ToolRuntime<UnifiedExecRequest, UnifiedExecAttempt> for UnifiedExecRunt
         ctx: &ToolCtx,
     ) -> Result<UnifiedExecAttempt, ToolError> {
         let base_command = &req.command;
+        let read_only_role = ctx.step_context.turn.config.rencrow_read_only;
+        let shell_mode = shell_mode_for_role(&self.shell_mode, read_only_role);
         let windows_sandbox_proxy_settings_mode = ctx.session.windows_sandbox_proxy_settings_mode;
         let session_shell = ctx.session.user_shell();
         let environment_shell = req
@@ -304,7 +317,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, UnifiedExecAttempt> for UnifiedExecRunt
                 .is_some_and(crate::config::NetworkProxySpec::credential_broker_enabled);
         if credential_broker_available
             && managed_network.is_some()
-            && matches!(self.shell_mode, UnifiedExecShellMode::ZshFork(_))
+            && matches!(&shell_mode, UnifiedExecShellMode::ZshFork(_))
         {
             return Err(ToolError::Rejected(
                 "credential brokerage does not yet support shell_zsh_fork; disable shell_zsh_fork to use the broker".to_string(),
@@ -511,7 +524,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, UnifiedExecAttempt> for UnifiedExecRunt
                     &mut runtime_path_prepends,
                 );
             }
-            if let UnifiedExecShellMode::ZshFork(zsh_fork_config) = &self.shell_mode {
+            if let UnifiedExecShellMode::ZshFork(zsh_fork_config) = &shell_mode {
                 apply_zsh_fork_path_prepend(
                     &mut env,
                     &mut runtime_path_prepends,
@@ -630,7 +643,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, UnifiedExecAttempt> for UnifiedExecRunt
         let metrics_sidecar =
             metrics_sidecar.map(|sidecar| Arc::new(std::sync::Mutex::new(Some(sidecar))));
 
-        if let UnifiedExecShellMode::ZshFork(zsh_fork_config) = &self.shell_mode {
+        if let UnifiedExecShellMode::ZshFork(zsh_fork_config) = &shell_mode {
             let command = build_unified_exec_sandbox_command(
                 &command,
                 &req.cwd,
@@ -888,6 +901,17 @@ mod tests {
             runtime.sandbox_cwd(&request),
             Some(&PathUri::from_abs_path(&sandbox_cwd))
         );
+    }
+
+    #[test]
+    fn read_only_role_selects_direct_shell_mode_and_other_roles_keep_zsh_fork() {
+        let configured = zsh_fork_mode();
+
+        assert_eq!(
+            shell_mode_for_role(&configured, true),
+            UnifiedExecShellMode::Direct
+        );
+        assert_eq!(shell_mode_for_role(&configured, false), configured);
     }
 
     #[tokio::test]

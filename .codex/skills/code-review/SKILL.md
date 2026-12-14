@@ -3,6 +3,8 @@ name: code-review
 description: Run a final code review on a pull request
 ---
 
+<!-- Modified by RenCrow Switch Core: added conditional fork security-review routing; upstream review and label behavior are preserved. -->
+
 Use subagents to review code using all code-review-* skills other than this orchestrator. One subagent per skill. Pass full skill path to subagents. Use xhigh reasoning.
 
 You must return every single issue from every subagent. You can return an unlimited number of findings.
@@ -12,3 +14,5 @@ Each finding must include a specific file path and line number.
 
 If the GitHub user running the review is the owner of the pull request add a `code-reviewed` label.
 Do not leave GitHub comments unless explicitly asked.
+
+For RenCrow Switch Core, follow the timing and reuse criteria in [Fork Rules](../../../FORK_RULES.md#セキュリティレビュー). When a new security review is needed, invoke [rencrow-security-review](../../../.agents/skills/rencrow-security-review/SKILL.md) once for the same scope. Include the result alongside the ordinary Markdown findings and follow the existing label behavior.

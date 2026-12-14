@@ -86,6 +86,7 @@ impl ToolOrchestrator {
             permissions: attempt.permissions,
             exec_server_permissions: attempt.exec_server_permissions,
             enforce_managed_network: attempt.enforce_managed_network,
+            read_only_role: attempt.read_only_role,
             manager: attempt.manager,
             sandbox_cwd: attempt.sandbox_cwd,
             workspace_roots: attempt.workspace_roots,
@@ -143,6 +144,7 @@ impl ToolOrchestrator {
         let mut already_approved = false;
 
         let environment = tool.turn_environment(req);
+        let read_only_role = turn_ctx.config.rencrow_read_only;
         let sandbox_manager = SandboxManager::new();
         #[cfg(target_os = "macos")]
         let sandbox_manager = sandbox_manager.with_allowed_symlinked_codex_home(
@@ -228,7 +230,8 @@ impl ToolOrchestrator {
         }
 
         // 2) First attempt under the selected sandbox.
-        let unsandboxed_allowed = unsandboxed_execution_allowed(&file_system_sandbox_policy);
+        let unsandboxed_allowed =
+            !read_only_role && unsandboxed_execution_allowed(&file_system_sandbox_policy);
         let sandbox_override = if unsandboxed_allowed {
             sandbox_override_for_first_attempt(
                 tool.sandbox_permissions(req),
@@ -238,41 +241,47 @@ impl ToolOrchestrator {
         } else {
             SandboxOverride::NoOverride
         };
-        let network_approval_spec = tool.network_approval_spec(req, tool_ctx);
+        let network_approval_spec = if read_only_role {
+            None
+        } else {
+            tool.network_approval_spec(req, tool_ctx)
+        };
         // Offline owner attachments stay offline unless approved command permissions grant
         // networking. Existing enabled controller proxies remain independently authoritative.
         // Preserve this baseline even when escalation skips the execution proxy, so retained
         // terminals still record that their launch bypassed network restrictions.
-        let managed_network_active = if owner_network_policy {
-            turn_ctx
-                .config
-                .permissions
-                .network
-                .as_ref()
-                .is_some_and(NetworkProxySpec::enabled)
-                || (network_approval_spec.is_some()
-                    || tool
-                        .sandbox_permissions(req)
-                        .requires_escalated_permissions())
-                    && effective_network_sandbox_policy(
-                        permission_profile.network_sandbox_policy(),
-                        network_approval_spec
-                            .as_ref()
-                            .and_then(|spec| spec.trigger.additional_permissions.as_ref()),
-                    )
-                    .is_enabled()
-        } else {
-            turn_ctx.network.is_some()
-        };
+        let managed_network_active = !read_only_role
+            && if owner_network_policy {
+                turn_ctx
+                    .config
+                    .permissions
+                    .network
+                    .as_ref()
+                    .is_some_and(NetworkProxySpec::enabled)
+                    || (network_approval_spec.is_some()
+                        || tool
+                            .sandbox_permissions(req)
+                            .requires_escalated_permissions())
+                        && effective_network_sandbox_policy(
+                            permission_profile.network_sandbox_policy(),
+                            network_approval_spec
+                                .as_ref()
+                                .and_then(|spec| spec.trigger.additional_permissions.as_ref()),
+                        )
+                        .is_enabled()
+            } else {
+                turn_ctx.network.is_some()
+            };
         let sandbox_preference = tool.sandbox_preference();
-        let sandbox_requested = match sandbox_override {
-            SandboxOverride::BypassSandboxFirstAttempt => false,
-            SandboxOverride::NoOverride => sandbox_manager.should_sandbox(
-                &permissions,
-                sandbox_preference,
-                managed_network_active,
-            ),
-        };
+        let sandbox_requested = read_only_role
+            || match sandbox_override {
+                SandboxOverride::BypassSandboxFirstAttempt => false,
+                SandboxOverride::NoOverride => sandbox_manager.should_sandbox(
+                    &permissions,
+                    sandbox_preference,
+                    managed_network_active,
+                ),
+            };
         let windows_sandbox_type = codex_protocol::sandbox::effective_windows_sandbox_type(
             sandbox_config.windows_sandbox_type,
             sandbox_config.windows_sandbox_level,
@@ -287,6 +296,14 @@ impl ToolOrchestrator {
         } else {
             SandboxType::None
         };
+        if read_only_role
+            && !executor_managed_process_sandbox
+            && initial_sandbox == SandboxType::None
+        {
+            return Err(ToolError::Rejected(
+                "read-only role requires an available process sandbox".to_string(),
+            ));
+        }
 
         let sandbox_policy_cwd = tool
             .sandbox_cwd(req)
@@ -303,6 +320,7 @@ impl ToolOrchestrator {
             permissions: &permissions,
             exec_server_permissions: permission_profile,
             enforce_managed_network: managed_network_active,
+            read_only_role,
             manager: &sandbox_manager,
             sandbox_cwd: &sandbox_policy_cwd,
             workspace_roots,
@@ -450,12 +468,13 @@ impl ToolOrchestrator {
                         .await?;
                 }
 
-                let retry_sandbox_requested = !unsandboxed_allowed
-                    && sandbox_manager.should_sandbox(
-                        &permissions,
-                        sandbox_preference,
-                        managed_network_active,
-                    );
+                let retry_sandbox_requested = read_only_role
+                    || (!unsandboxed_allowed
+                        && sandbox_manager.should_sandbox(
+                            &permissions,
+                            sandbox_preference,
+                            managed_network_active,
+                        ));
                 let retry_sandbox = if retry_sandbox_requested && !executor_managed_process_sandbox
                 {
                     sandbox_manager.select_initial(
@@ -467,6 +486,14 @@ impl ToolOrchestrator {
                 } else {
                     SandboxType::None
                 };
+                if read_only_role
+                    && !executor_managed_process_sandbox
+                    && retry_sandbox == SandboxType::None
+                {
+                    return Err(ToolError::Rejected(
+                        "read-only role requires an available process sandbox".to_string(),
+                    ));
+                }
                 let retry_sandbox_exe = if unsandboxed_allowed {
                     None
                 } else {
@@ -478,6 +505,7 @@ impl ToolOrchestrator {
                     permissions: &permissions,
                     exec_server_permissions: permission_profile,
                     enforce_managed_network: managed_network_active,
+                    read_only_role,
                     manager: &sandbox_manager,
                     sandbox_cwd: &sandbox_policy_cwd,
                     workspace_roots,

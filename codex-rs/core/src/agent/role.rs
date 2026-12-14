@@ -69,6 +69,44 @@ pub(crate) async fn apply_role_to_config(
         })
 }
 
+/// Applies only a role's security settings, preserving upstream resume semantics.
+pub(crate) async fn apply_role_security_to_config(
+    config: &mut Config,
+    role_name: Option<&str>,
+) -> Result<(), String> {
+    let role_name = role_name.unwrap_or(DEFAULT_ROLE_NAME);
+
+    let role = resolve_role_config(config, role_name)
+        .cloned()
+        .ok_or_else(|| format!("unknown agent_type '{role_name}'"))?;
+
+    apply_role_security_to_config_inner(config, role_name, &role)
+        .await
+        .map_err(|err| {
+            tracing::warn!("failed to apply role security to config: {err}");
+            AGENT_TYPE_UNAVAILABLE_ERROR.to_string()
+        })
+}
+
+async fn apply_role_security_to_config_inner(
+    config: &mut Config,
+    role_name: &str,
+    role: &AgentRoleConfig,
+) -> anyhow::Result<()> {
+    let is_built_in = !config.agent_roles.contains_key(role_name);
+    let Some(config_file) = role.config_file.as_ref() else {
+        return Ok(());
+    };
+    let role_layer_toml = load_role_layer_toml(config, config_file, is_built_in, role_name).await?;
+    let role_config = deserialize_config_toml_with_base(role_layer_toml, &config.codex_home)?;
+    apply_role_security_overrides(
+        config,
+        role_config.rencrow_tool_allowlist,
+        role_config.rencrow_read_only,
+    );
+    Ok(())
+}
+
 /// Applies only the model and reasoning effort from an inherited parent role.
 ///
 /// Full-history forks already inherit the parent's effective runtime and security config. This
@@ -144,11 +182,11 @@ async fn apply_role_to_config_inner(
     let role_config = deserialize_config_toml_with_base(role_layer_toml, &config.codex_home)?;
     // A role only narrows: its tool allowlist intersects the inherited one, and it can turn the
     // sandbox read-only but never back (ROLE_TOOL_POLICY.md).
-    let tool_allowlist = crate::tools::rencrow_tool_allowlist::narrow(
-        config.rencrow_tool_allowlist.clone(),
+    let (tool_allowlist, read_only) = apply_role_security_overrides(
+        config,
         role_config.rencrow_tool_allowlist.clone(),
+        role_config.rencrow_read_only,
     );
-    let read_only = config.rencrow_read_only || role_config.rencrow_read_only.unwrap_or(false);
     if role_config
         .rencrow_execution_guard
         .as_ref()
@@ -224,6 +262,21 @@ async fn apply_role_to_config_inner(
     config.rencrow_read_only = read_only;
     config.rencrow_execution_guard = execution_guard;
     Ok(())
+}
+
+fn apply_role_security_overrides(
+    config: &mut Config,
+    role_tool_allowlist: Option<Vec<String>>,
+    role_read_only: Option<bool>,
+) -> (Option<Vec<String>>, bool) {
+    let tool_allowlist = crate::tools::rencrow_tool_allowlist::narrow(
+        config.rencrow_tool_allowlist.clone(),
+        role_tool_allowlist,
+    );
+    let read_only = config.rencrow_read_only || role_read_only.unwrap_or(false);
+    config.rencrow_tool_allowlist = tool_allowlist.clone();
+    config.rencrow_read_only = read_only;
+    (tool_allowlist, read_only)
 }
 
 async fn load_role_layer_toml(

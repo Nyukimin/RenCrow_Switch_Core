@@ -150,29 +150,29 @@ pub(crate) async fn prepare_agent_spawn_config(
     }
     apply_spawn_agent_service_tier(session, &mut config, turn).await?;
     apply_spawn_agent_runtime_overrides(&mut config, turn)?;
-    // Narrow after inheriting the parent's permissions, so a read-only role can only lose access.
-    if config.rencrow_read_only {
-        let read_only = crate::agent::rencrow_read_only::read_only_profile(
-            config.permissions.permission_profile(),
-        )?;
-        config
-            .permissions
-            .set_permission_profile(read_only)
-            .map_err(|err| format!("read-only agent role is invalid: {err}"))?;
-    }
+    apply_read_only_role_permissions(&mut config)?;
 
     // Remember an applied configured default so cold reload reapplies its restrictions.
-    let role_name = selected_role_name
-        .or_else(|| {
-            (!options.full_history_fork
-                && config
-                    .agent_roles
-                    .get(DEFAULT_ROLE_NAME)
-                    .is_some_and(|role| role.config_file.is_some()))
-            .then_some(DEFAULT_ROLE_NAME)
-        })
-        .map(str::to_owned);
+    let configured_default_role = config
+        .agent_roles
+        .get(DEFAULT_ROLE_NAME)
+        .is_some_and(|role| role.config_file.is_some());
+    let role_name = persisted_spawn_role_name(
+        options.full_history_fork,
+        selected_role_name,
+        configured_default_role,
+    );
     Ok(PreparedSpawnConfig { config, role_name })
+}
+
+fn persisted_spawn_role_name(
+    full_history_fork: bool,
+    requested_role_name: Option<&str>,
+    configured_default_role: bool,
+) -> Option<String> {
+    requested_role_name
+        .or_else(|| (!full_history_fork && configured_default_role).then_some(DEFAULT_ROLE_NAME))
+        .map(str::to_owned)
 }
 
 /// Builds the base config snapshot for a newly spawned sub-agent.
@@ -230,6 +230,40 @@ fn build_agent_shared_config(turn: &TurnContext) -> Result<Config, String> {
     apply_spawn_agent_runtime_overrides(&mut config, turn)?;
 
     Ok(config)
+}
+
+/// Applies the existing read-only role restriction after all thread settings are restored.
+pub(crate) fn apply_read_only_role_permissions(config: &mut Config) -> Result<(), String> {
+    if !config.rencrow_read_only {
+        return Ok(());
+    }
+    let read_only = crate::agent::rencrow_read_only::read_only_profile(
+        config.permissions.permission_profile(),
+    )?;
+    config
+        .permissions
+        .set_permission_profile(read_only)
+        .map_err(|err| format!("read-only agent role is invalid: {err}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::persisted_spawn_role_name;
+    use crate::agent::role::DEFAULT_ROLE_NAME;
+
+    #[test]
+    fn configured_default_role_is_persisted_for_fresh_child() {
+        assert_eq!(
+            persisted_spawn_role_name(false, None, true),
+            Some(DEFAULT_ROLE_NAME.to_string())
+        );
+    }
+
+    #[test]
+    fn configured_default_role_is_not_persisted_for_full_history_fork() {
+        assert_eq!(persisted_spawn_role_name(true, None, true), None);
+    }
 }
 
 fn reject_full_fork_agent_type_override(agent_type: Option<&str>) -> Result<(), String> {

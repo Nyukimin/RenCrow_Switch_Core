@@ -289,6 +289,7 @@ fn windows_sandbox_env_preserves_denied_reads_or_rejects_unsupported_backend() {
         permissions: &permissions,
         exec_server_permissions: &permissions,
         enforce_managed_network: false,
+        read_only_role: false,
         manager: &manager,
         sandbox_cwd: &cwd_uri,
         workspace_roots: std::slice::from_ref(&cwd_uri),
@@ -343,6 +344,103 @@ fn windows_sandbox_env_preserves_denied_reads_or_rejects_unsupported_backend() {
 }
 
 #[test]
+fn read_only_attempt_blocks_proxy_and_network_additions_on_both_launch_paths() {
+    let cwd: AbsolutePathBuf = std::env::current_dir()
+        .expect("current dir")
+        .try_into()
+        .expect("absolute cwd");
+    let cwd_uri = PathUri::from_abs_path(&cwd);
+    let permissions = codex_protocol::models::PermissionProfile::read_only();
+    let manager = SandboxManager::new();
+    let attempt = SandboxAttempt {
+        sandbox: SandboxType::None,
+        sandbox_requested: true,
+        permissions: &permissions,
+        exec_server_permissions: &permissions,
+        enforce_managed_network: true,
+        read_only_role: true,
+        manager: &manager,
+        sandbox_cwd: &cwd_uri,
+        workspace_roots: std::slice::from_ref(&cwd_uri),
+        sandbox_exe: None,
+        use_legacy_landlock: false,
+        windows_sandbox_type: SandboxType::None,
+        windows_sandbox_level: codex_protocol::config_types::WindowsSandboxLevel::Disabled,
+        network_denial_cancellation_token: None,
+        network_proxy: None,
+    };
+    let command = || SandboxCommand {
+        program: "sh".into(),
+        args: vec!["-c".to_string(), "true".to_string()],
+        cwd: cwd_uri.clone(),
+        env: HashMap::new(),
+        managed_network: Some(ManagedNetworkSandboxContext::default()),
+        additional_permissions: Some(codex_protocol::models::AdditionalPermissionProfile {
+            network: Some(codex_protocol::models::NetworkPermissions {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            file_system: Some(codex_protocol::models::FileSystemPermissions {
+                entries: vec![FileSystemSandboxEntry::new(
+                    FileSystemPath::Special {
+                        value: FileSystemSpecialPath::Root,
+                    },
+                    FileSystemAccessMode::Write,
+                )],
+                glob_scan_max_depth: None,
+            }),
+        }),
+    };
+    let options = || crate::sandboxing::ExecOptions {
+        expiration: crate::exec::ExecExpiration::DefaultTimeout,
+        capture_policy: crate::exec::ExecCapturePolicy::ShellTool,
+    };
+
+    let local = attempt
+        .env_for(
+            command(),
+            options(),
+            /*network*/ None,
+            /*environment_id*/ None,
+        )
+        .expect("prepare local sandbox request");
+    assert!(local.network.is_none());
+    assert_eq!(
+        local.permission_profile.network_sandbox_policy(),
+        NetworkSandboxPolicy::Restricted
+    );
+    assert!(
+        local
+            .permission_profile
+            .file_system_sandbox_policy()
+            .entries
+            .iter()
+            .any(|entry| entry.access == FileSystemAccessMode::Write)
+    );
+
+    let executor = attempt
+        .env_for_exec_server(command(), options())
+        .expect("prepare executor sandbox request");
+    assert!(!executor.exec_server_enforce_managed_network);
+    assert!(executor.exec_server_managed_network.is_none());
+    let executor_permissions = &executor
+        .exec_server_sandbox
+        .expect("executor sandbox context")
+        .permissions;
+    assert_eq!(
+        executor_permissions.network_sandbox_policy(),
+        NetworkSandboxPolicy::Restricted
+    );
+    assert!(
+        executor_permissions
+            .file_system_sandbox_policy()
+            .entries
+            .iter()
+            .any(|entry| entry.access == FileSystemAccessMode::Write)
+    );
+}
+
+#[test]
 fn exec_server_env_keeps_command_native_and_carries_sandbox_context() {
     let cwd: AbsolutePathBuf = std::env::current_dir()
         .expect("current dir")
@@ -360,6 +458,7 @@ fn exec_server_env_keeps_command_native_and_carries_sandbox_context() {
         permissions: &permissions,
         exec_server_permissions: &exec_server_permissions,
         enforce_managed_network: true,
+        read_only_role: false,
         manager: &manager,
         sandbox_cwd: &cwd_uri,
         workspace_roots: std::slice::from_ref(&cwd_uri),
