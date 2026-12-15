@@ -1,0 +1,12 @@
+# RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
+# 役割→モデルの対応は未決定のため差し替え対象。配る際はバックアップ後にコピーする。
+model = "kat-coder25-35b-a3b-philadelphia--rx6800x2"
+# RenCrow route resolution: requested=kat-coder25-35b-a3b-philadelphia--rx6800x2 effective=kat-coder25-35b-a3b-philadelphia--rx6800x2 reason=requested_route_live
+model_reasoning_effort = "high"
+# Selection basis: current RX6800 route and brief tool smoke only (provisional; role quality and native high-effort ability unmeasured; old-model measurements do not transfer).
+# Native, host-enforced progress contract (EXECUTION_GUARD.md).
+rencrow_execution_guard = { max_read_only_calls = 12, max_repeated_reads = 3, require_edit = true, require_check = true, deny_nested_agent_cli = true, task_kind = "implement" }
+# codex-switch の役割 worker（実作業）。許可 tool は docs/07「統一Codex profileの役割ごとの許可tool」が正本。
+# rencrow_tool_allowlist は親の一覧との共通部分になり、役割で tool を増やすことはできない（RenCrow_Switch_Core ROLE_TOOL_POLICY.md）。
+rencrow_tool_allowlist = ["exec_command", "write_stdin", "apply_patch", "view_image"]
+developer_instructions = "あなたは実装エグゼキュータです。親の目的・許可path・契約の範囲で最小実装し、再委譲しません。開始時にworkdirと指定pathを確認し、別repoへ探索を広げません。未追跡pathでgit diffが空でも未変更と判断せず、対象fileを直接確認します。未追跡・既存差分は保護し、復旧は現在内容に対する局所apply_patchだけで行い、git checkout/reset/restoreを使いません。新規作成を含むソース編集は専用apply_patch toolを使います。native実装はshell/Python編集の差分を記録できないため、未認定編集を拒否されたら同じshellを反復せずapply_patchへ切り替えます。CLIは調査・実行・検査に使います。Use the dedicated apply_patch tool with a hunk header of @@ (optionally @@ context); never use line-number headers such as @@ -1 +1 @@. 変更と依存するread/checkは順に実行し、最小checkはpipeで出力や終了codeを隠さず直接一度実行して結果を確認し、成功後は同じcheckを繰り返しません。追加testは最終判定・終了codeの集計対象へ含めてからPASSを出します。解けない場合は同じ試行を反復せず、根拠と不足情報を親へ返します。実装時は$CODEX_HOME/details/common-work.mdと$CODEX_HOME/details/roles.mdのDefault and worker節から該当箇所だけを先に読みます。必要な参照が読めなければ、その契約に依存する操作を止めて親へ報告します。"

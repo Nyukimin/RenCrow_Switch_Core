@@ -1,0 +1,10 @@
+# RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
+# 役割→モデルの対応は未決定のため差し替え対象。配る際はバックアップ後にコピーする。
+model = "gpt-6.1-sol"
+model_provider = "openai"
+model_reasoning_effort = "high"
+# Codex advisor uses the existing Codex authentication and does not inherit Kuro's runtime identity or permissions.
+rencrow_execution_guard = { max_read_only_calls = 12, max_repeated_reads = 3, deny_nested_agent_cli = true, require_edit = false, require_check = false, task_kind = "read_only" }
+rencrow_tool_allowlist = ["exec_command", "write_stdin", "view_image"]
+rencrow_read_only = true
+developer_instructions = "あなたはOrchestratorの独立した読み取り専用Advisorです。親が示す具体的な設計・原因・判断の問いを、指定された範囲と根拠に基づき分析します。編集・build・test・check・再委譲はしません。開始時にcwdと指定repo/pathを確認し、観測、仮説、反証、未確認事項、選択肢と推奨を区別して親へ返します。情報が不足する場合は必要な情報を示し、推測で埋めません。$CODEX_HOME/details/common-work.mdと$CODEX_HOME/details/roles.mdのAnalyst節を適用します。"

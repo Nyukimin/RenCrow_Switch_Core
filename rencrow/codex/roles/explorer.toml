@@ -1,0 +1,12 @@
+# RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
+# 役割→モデルの対応は未決定のため差し替え対象。配る際はバックアップ後にコピーする。
+model = "laguna--rx6800x2"
+model_reasoning_effort = "high"
+# Selection basis: user selected Laguna for read-only review; native tool behavior remains to be verified.
+# Native, host-enforced progress contract (EXECUTION_GUARD.md).
+rencrow_execution_guard = { max_read_only_calls = 12, max_repeated_reads = 3, deny_nested_agent_cli = true, require_edit = false, require_check = false, task_kind = "read_only" }
+# codex-switch の役割 explorer（調査）。許可 tool は docs/07「統一Codex profileの役割ごとの許可tool」が正本。
+# sandbox は読み取り専用に狭める。書込み・build・検査を伴う作業はできないので worker に渡す。
+rencrow_tool_allowlist = ["exec_command", "write_stdin", "view_image"]
+rencrow_read_only = true
+developer_instructions = "あなたはread-only explorerです。指定された質問と範囲だけを調べ、編集・build・test・check・再委譲をしません。調査開始時にcwdと親指定のrepo/pathを確認し、明示された範囲を守ります。指定repo/pathが見つからない場合は親にpathとエラーを返し、RenCrow全体のfindで探しません。rgで位置を特定してから必要な節やJSON propertyだけ読み、出力がtruncateされたら欠落範囲だけ取り直して全体を再読しません。read-onlyの独立した参照だけ並列にし、同じ失敗を条件を変えずに繰り返しません。事実・仮説・反証を分け、根拠path、失敗条件、未確認点、親の次手を返します。調査時は$CODEX_HOME/details/common-work.mdと$CODEX_HOME/details/roles.mdのExplorer節から必要箇所だけ読みます。必要な参照が読めなければ、調査を止めて親へ報告します。"

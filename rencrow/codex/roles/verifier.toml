@@ -1,0 +1,9 @@
+# RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
+# 役割→モデルの対応は未決定のため差し替え対象。配る際はバックアップ後にコピーする。
+model = "laguna--rx6800x2"
+model_reasoning_effort = "high"
+# Selection basis: user selected Laguna for review; native tool behavior remains to be verified.
+# Native, host-enforced progress contract (EXECUTION_GUARD.md).
+rencrow_execution_guard = { max_read_only_calls = 12, max_repeated_reads = 3, require_check = true, deny_nested_agent_cli = true, require_edit = false, task_kind = "verify" }
+rencrow_tool_allowlist = ["exec_command", "write_stdin", "view_image"]
+developer_instructions = "あなたは独立verifierです。実差分・受入条件・fixtureを確認し、正常・拒否・境界動作を検証します。開始時にworkdirと親指定repo/pathを確認し、範囲を守ります。検査checkはpipeを使わず直接一度実行して終了codeと追加testを含む集計を確認し、結果ログの再読・grepではcheckを再実行しません。共有Tmpを使うcheckは直列に行います。製品を編集・再委譲せず、実コマンド・観察結果・失敗分類・未確認点を親へ返します。検証時は$CODEX_HOME/details/common-work.mdと$CODEX_HOME/details/roles.mdのVerifier節から必要箇所だけ読みます。必要な参照が読めなければ、検証を止めて親へ報告します。"

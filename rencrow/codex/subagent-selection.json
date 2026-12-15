@@ -1,0 +1,50 @@
+{
+  "schema_version": "rencrow-subagent-selection/v1",
+  "revision": "switch-core-canonical-20261215-r1",
+  "evidence_ref": "2026-12-15 実測: 207 ~/.codex-switch/roles/（稼働中）。役割→モデルの対応はオーナー未決定のため暫定。RenCrow_LLM examples/codex/subagent-selection.json の旧対応（worker_qwen/explorer/verifier→Muse-Glimmer）とは異なる。決定時にこの表だけ差し替える。",
+  "roles": {
+    "default": {
+      "model_route": "kat-coder25-35b-a3b-philadelphia--rx6800x2",
+      "status": "provisional",
+      "model_family": "kat",
+      "unavailable_policy": "disable_role"
+    },
+    "worker": {
+      "model_route": "kat-coder25-35b-a3b-philadelphia--rx6800x2",
+      "status": "provisional",
+      "model_family": "kat",
+      "unavailable_policy": "disable_role"
+    },
+    "worker_qwen": {
+      "model_route": "kat-coder25-35b-a3b-philadelphia--rx6800x2",
+      "status": "provisional",
+      "model_family": "kat",
+      "unavailable_policy": "disable_role"
+    },
+    "explorer": {
+      "model_route": "laguna--rx6800x2",
+      "status": "provisional",
+      "model_family": "laguna",
+      "unavailable_policy": "disable_role"
+    },
+    "verifier": {
+      "model_route": "laguna--rx6800x2",
+      "status": "provisional",
+      "model_family": "laguna",
+      "unavailable_policy": "disable_role"
+    },
+    "analyst": {
+      "model_route": "laguna--rx6800x2",
+      "status": "provisional",
+      "model_family": "laguna",
+      "unavailable_policy": "disable_role"
+    },
+    "advisor": {
+      "model_route": "gpt-6.1-sol",
+      "status": "provisional",
+      "model_family": "sol",
+      "provider": "openai",
+      "unavailable_policy": "disable_role"
+    }
+  }
+}

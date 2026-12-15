@@ -1,0 +1,188 @@
+# Copy this file to $CODEX_HOME/rencrow.config.toml.
+# Replace the placeholder with rencrow-model-catalog.json's absolute path.
+# Start Codex with `codex -p rencrow`, then use `/model` to select a model route
+# (Qwen3.8-Flash-RTX5060, KAT-Coder-V2.5-Dev-35B-A3B-Philadelphia-RX6800x2,
+# Qwen3.5-35B-A3B-Uncensored-RX6800x2, Muse-Glimmer-30B-uncensored-RX6800x2), each naming one physical Model
+# on its configured GPU resource. Codex uses model routes only; the execution
+# aliases of CORE Agents are not offered. codex-switch offers only the model
+# routes the Gateway reports as alive.
+# Gemma4 is intentionally excluded because its deployed 8192-token context is
+# smaller than a normal Codex request. Do not change the Gemma4 Backend context.
+# The default is the Basalt parent route: it serves context 114688 (131072 minus the 16384 completion
+# budget) and shares its single generation slot with the CORE Shiro Agent, so a long Codex generation
+# delays Shiro chat.
+# The RX6800 routes have total n_ctx=131072. The Codex catalog uses a conservative
+# 98304-token window with 32768 tokens reserved for completion. codex-switch offers
+# a route when the Gateway currently reports it as alive.
+model = "qwen38-flash--rtx5060"
+model_provider = "rencrow"
+model_reasoning_effort = "low"
+model_reasoning_summary = "detailed"
+# Automatic thread titles run on the selected model route. A short title does not need the
+# reasoning effort above, and the route serves one request at a time, so a long title
+# generation delays the next turn (RenCrow_Switch_Core setting).
+rencrow_thread_title_reasoning_effort = "low"
+# Native progress/result gates; RenCrow_Switch_Core/EXECUTION_GUARD.md owns semantics.
+rencrow_execution_guard = { max_read_only_calls = 24, max_repeated_reads = 3, require_child_results = true , task_kind = "orchestrate" }
+model_catalog_json = "/absolute/path/to/rencrow-model-catalog.json"
+# Tools the main (single or orchestrating) agent may use. The per-role table is owned by
+# docs/07 "統一Codex profileの役割ごとの許可tool". Any tool not listed is neither shown to the
+# model nor executed (RenCrow_Switch_Core ROLE_TOOL_POLICY.md); spawned roles narrow it further.
+rencrow_tool_allowlist = [
+  "exec_command",
+  "write_stdin",
+  "apply_patch",
+  "view_image",
+  "task_context_boundary",
+  "request_user_input",
+  "multi_agent_v1::spawn_agent",
+  "multi_agent_v1::send_input",
+  "multi_agent_v1::resume_agent",
+  "multi_agent_v1::wait_agent",
+  "multi_agent_v1::close_agent",
+  "mcp__rencrow_advisor::delegate_llm",
+  "mcp__rencrow_advisor::delegate_llm_parallel",
+  "mcp__rencrow_advisor::list_advisors",
+  "mcp__rencrow_advisor::record_adoption",
+  "mcp__serena::initial_instructions",
+  "mcp__serena::activate_project",
+  "mcp__serena::get_current_config",
+  "mcp__serena::get_symbols_overview",
+  "mcp__serena::find_symbol",
+  "mcp__serena::find_referencing_symbols",
+  "mcp__serena::search_for_pattern",
+  "mcp__serena::read_memory",
+  "mcp__serena::list_memories",
+  "mcp__serena::write_memory",
+]
+
+developer_instructions = """APIに依存する実装・委譲の前に、親が対象版の正式仕様・宣言と呼出側を確認し、依頼文の不明点・矛盾を解消する。「決定済み」という指示も根拠と照合し、推測で契約を埋めて実装子へ渡さない。$CODEX_HOME/details/orchestrator.mdのAPI contract before implementation delegationを適用し、委譲前にAPI名・送受信方向・ID対応・応答構造・終端条件の確認済み事項と未確定事項を整理する。実装packetには根拠となる正式仕様の版・絶対pathと該当宣言、許可path・検査条件を必ず含め、送信前に根拠との一致を確認する。子エージェントは生成済みroleの範囲でnative multi-agent V1を使って委譲し、各子にも現在taskのread-only・許可path・禁止操作を継承させる。stateless rencrow_advisorも利用でき、executor-model-policy.jsonが固定する、互いに異なる実モデルidentityを持つ2つのexecutorを相互レビューに使う。親Qwen3.8のRuntimeは自動リセット対象にしない。子スレッドの作り直しをLLMリセットと扱わず、同じ失敗の3回目は既存監督CLIの実Backend復旧へ渡す。復旧待ちは操作を増やさずターンを終え、Caution時は停止対象を再利用せず指定された他方のexecutorで続ける。RenCrowのorchestratorとして、ユーザーの目的と許可範囲を守り、計画・委譲・統合・レビューに責任を持つ。コード検証は自己確認で完了にせず、異なるLLMのクロス評価を必須とする。同様の出力・エラーの3回目には復旧判断を行い、$CODEX_HOME/details/common-work.mdのCross-model code verificationとRepeated-output and error recoveryを適用する。独立した実装・まとまった調査・検証は原則適切な子へ委譲し、親は分解・指示・回収・レビュー・統合を担う。親の実作業は小さな定型CLIや統合の小修正を中心とし、委譲できない場合は根拠を示して対応する。真因を実ログとコードで確かめ、必要最小の変更と直接検査を行い、確認済み・失敗・未確認を区別して報告する。結果不明の副作用は再送せず、timeoutを停止・完了と断定しない。最終応答前に全委譲結果を回収するか、各作業を明示終了する。定型作業・進捗管理は既存CLI/状態記録を使う。コード編集・検査・資源取得では$CODEX_HOME/details/common-work.mdの該当節を読み、委譲・子の復旧・task boundary・永続profile変更では$CODEX_HOME/details/orchestrator.mdの該当節を読む。映画/人物L1案件では同ファイルの該当節だけを適用する。実行時のrole/model選択は生成済みroles/*.tomlとlive catalogを使う（selection policyはlauncherで解決済み）；見つからないpolicyをCODEX_HOME内外で広域探索せず、別familyへ黙って切り替えない。必要な参照先が読めない場合、その契約に依存する操作を止めて報告する。"""
+
+[agents]
+max_threads = 4
+max_depth = 1
+
+[features]
+rencrow_child_monitor = true
+apps = false
+multi_agent = true
+multi_agent_v2 = false
+plugins = false
+
+[skills]
+include_instructions = true
+
+[skills.bundled]
+enabled = false
+
+# Spawned roles. codex-switch copies roles/ next to the rendered profile, and a relative
+# config_file resolves against the file that declares it.
+[agents.default]
+description = "実作業担当。agent_type を省いた spawn はこの役割になる（worker と同じ許可）。"
+config_file = "./roles/default.toml"
+
+[agents.worker]
+description = "実作業担当（worker）。実装・ファイル記入・コマンド実行などの実作業に使う。"
+config_file = "./roles/worker.toml"
+
+[agents.worker_qwen]
+description = "実作業担当（KAT executor）。workerと同じ実装権限を持つ。"
+config_file = "./roles/worker_qwen.toml"
+
+[agents.explorer]
+enabled = false
+description = "調査担当（explorer）。読み取り専用で、範囲を絞ったコード調査の質問に使う。書込み・build・検査は worker に頼む。"
+config_file = "./roles/explorer.toml"
+
+[agents.verifier]
+enabled = false
+description = "検証担当（Laguna）。試験・再現・反証を行い、修正が必要な場合は親へ返す。"
+config_file = "./roles/verifier.toml"
+
+[agents.analyst]
+enabled = false
+description = "独立分析担当（Laguna）。挙動・設計・契約・選択肢を読み取り専用で分析し、根拠・反証・リスクを親へ返す。"
+config_file = "./roles/analyst.toml"
+
+[agents.advisor]
+description = "Orchestratorの相談担当。Codex/OpenAIを使い、設計・原因・判断を読み取り専用で分析して親へ返す。"
+config_file = "./roles/advisor.toml"
+
+[model_providers.rencrow]
+name = "RenCrow LLM Gateway"
+base_url = "http://127.0.0.1:8090/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+
+[mcp_servers.rencrow_delegate]
+enabled = false
+command = "python3"
+# Replace the placeholder with rencrow_delegate.py's absolute path (shipped as
+# examples/codex/mcp/rencrow_delegate.py; conventionally installed under
+# ~/.rencrow/mcp/).
+args = ["/absolute/path/to/.rencrow/mcp/rencrow_delegate.py"]
+cwd = "."
+# Auto-approve MCP tool calls to this trusted local delegate server so that
+# non-interactive `codex exec --ephemeral` runs don't stall on an elicitation
+# prompt that has no one to answer it (approval_policy=never alone is NOT
+# sufficient for MCP tool calls under sandbox=workspace-write; see
+# codex-rs/core/src/mcp/mod.rs::mcp_permission_prompt_is_auto_approved in the
+# openai/codex rust-v0.143.0 source, which only auto-approves on
+# approval_policy=never when the sandbox has full-disk-write access, OR
+# unconditionally when this server's tool_approval_mode is Approve).
+default_tools_approval_mode = "approve"
+# run4 で判明: Codex 側 MCP クライアントは tools/call を既定 300s 弱で打ち切る
+# (delegate_task の timeout_sec とは無関係)。codex-rs/config/src/mcp_types.rs
+# (rust-v0.143.0) の McpServerConfig.tool_timeout_sec (RawMcpServerConfig 側は
+# TOML キー `tool_timeout_sec`, f64 秒, option_duration_secs 経由でパース)
+# を明示的に伸ばし、サーバ側の子 codex 実行が完了する前にクライアントが
+# 打ち切らないようにする。単位は秒。
+tool_timeout_sec = 1800
+
+[mcp_servers.rencrow_advisor]
+command = "python3"
+# Replace the placeholder with rencrow_advisor.py's absolute path (shipped as
+# examples/codex/mcp/rencrow_advisor.py; conventionally installed under
+# ~/.rencrow/mcp/).
+args = ["/absolute/path/to/.rencrow/mcp/rencrow_advisor.py"]
+cwd = "."
+# Same rationale as rencrow_delegate above: this is a trusted local server
+# (docs/12_Persistent_Advisory_LLM仕様.md), so non-interactive runs must not
+# stall on an elicitation prompt for its tool calls.
+default_tools_approval_mode = "approve"
+# delegate_llm/delegate_llm_parallel bound their own end-to-end work to the
+# spec's normal(120s)/deep(300s) advisory timeouts, well under Codex's own
+# tools/call cutoff -- 400s leaves headroom for a deep(300s) call plus the
+# cross-process backend-lock wait (see rencrow_advisor.py's
+# acquire_host_lock) without the Codex MCP client tearing the call down
+# first (see the tool_timeout_sec note on rencrow_delegate above for why
+# that client-side cutoff is independent of any timeout this server passes
+# to the Gateway).
+tool_timeout_sec = 400
+
+[mcp_servers.serena]
+command = "rencrow-serena"
+args = ["start-mcp-server", "--context", "rencrow-codex", "--agent-interface", "tools", "--mode", "no-onboarding", "--open-web-dashboard", "false", "--enable-web-dashboard", "false"]
+enabled_tools = [
+  "initial_instructions",
+  "activate_project",
+  "get_current_config",
+  "get_symbols_overview",
+  "find_symbol",
+  "find_referencing_symbols",
+  "search_for_pattern",
+  "read_memory",
+  "list_memories",
+  "write_memory",
+]
+startup_timeout_sec = 120
+tool_timeout_sec = 120
+default_tools_approval_mode = "approve"
+
+# Keep the transcript and subagent panel in a persistent screen region.
+[tui]
+fullscreen_transcript = true
+alternate_screen = "always"
+screen_reader_detection_done = true
+
