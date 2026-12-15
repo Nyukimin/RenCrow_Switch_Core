@@ -1,8 +1,8 @@
 # RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
 # 役割→モデルの対応は未決定のため差し替え対象。配る際はバックアップ後にコピーする。
-model = "laguna--rx6800x2"
+model = "ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3"
 model_reasoning_effort = "high"
-# Selection basis: user selected Laguna for review; native tool behavior remains to be verified.
+# Selection basis: 2026-12-15 オーナー決定で、実体のない旧モデル枠を Bonsai へ差し替え。native tool behavior remains to be verified.
 # Native, host-enforced progress contract (EXECUTION_GUARD.md).
 rencrow_execution_guard = { max_read_only_calls = 12, max_repeated_reads = 3, require_check = true, deny_nested_agent_cli = true, require_edit = false, task_kind = "verify" }
 rencrow_tool_allowlist = ["exec_command", "write_stdin", "view_image"]

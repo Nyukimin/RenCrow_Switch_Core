@@ -77,31 +77,36 @@ enabled = false
 
 # Spawned roles. codex-switch copies roles/ next to the rendered profile, and a relative
 # config_file resolves against the file that declares it.
+# 役割→モデル（2026-12-15 オーナー決定）: オーケストレータ（主）= qwen38-flash--rtx5060、
+# アドバイザー advisor = gpt-6.1-sol（openai）。KAT と Bonsai はどちらも全ての作業を負える
+# エグゼキュータ。default/worker/worker_qwen = KAT、worker_bonsai = Bonsai、
+# explorer/verifier/analyst = Bonsai（権限制限は各 roles/*.toml のまま）。
 [agents.default]
-description = "実作業担当。agent_type を省いた spawn はこの役割になる（worker と同じ許可）。"
+description = "実作業担当（KAT）。agent_type を省いた spawn はこの役割になる（worker と同じ許可）。"
 config_file = "./roles/default.toml"
 
 [agents.worker]
-description = "実作業担当（worker）。実装・ファイル記入・コマンド実行などの実作業に使う。"
+description = "実作業担当（KAT）。実装・ファイル記入・コマンド実行などの実作業に使う。"
 config_file = "./roles/worker.toml"
 
 [agents.worker_qwen]
 description = "実作業担当（KAT executor）。workerと同じ実装権限を持つ。"
 config_file = "./roles/worker_qwen.toml"
 
+[agents.worker_bonsai]
+description = "実作業担当（Bonsai executor）。worker と同じ実装権限を持つ。"
+config_file = "./roles/worker_bonsai.toml"
+
 [agents.explorer]
-enabled = false
 description = "調査担当（explorer）。読み取り専用で、範囲を絞ったコード調査の質問に使う。書込み・build・検査は worker に頼む。"
 config_file = "./roles/explorer.toml"
 
 [agents.verifier]
-enabled = false
-description = "検証担当（Laguna）。試験・再現・反証を行い、修正が必要な場合は親へ返す。"
+description = "検証担当（Bonsai、KATでも可）。試験・再現・反証を行い、修正が必要な場合は親へ返す。"
 config_file = "./roles/verifier.toml"
 
 [agents.analyst]
-enabled = false
-description = "独立分析担当（Laguna）。挙動・設計・契約・選択肢を読み取り専用で分析し、根拠・反証・リスクを親へ返す。"
+description = "独立分析担当（Bonsai、KATでも可）。挙動・設計・契約・選択肢を読み取り専用で分析し、根拠・反証・リスクを親へ返す。"
 config_file = "./roles/analyst.toml"
 
 [agents.advisor]

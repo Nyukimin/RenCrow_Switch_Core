@@ -32,19 +32,23 @@ RenCrow_LLM 側は「ひな形を読み、placeholder を解決して各マシ�
 
 `[projects.*]` の trust 設定と `[tui]` はマシン個別なのでひな形に書かない。RenCrow_LLM 側の `preserveCodexLocalState` が既存値を保持する。
 
-## 役割→モデル対応（2026-12-15 時点・暫定）
+## 役割→モデル対応（2026-12-15 オーナー決定）
 
-役割→モデルの対応はオーナー未決定。207 の現在の実設定を出発点にし、決定時に `subagent-selection.json` と `roles/*.toml` の `model` 行だけ差し替えられる形にしている。
+オーナー決定「Laguna は存在しません。Bonsai に入れ替えて。Bonsai と KAT はエグゼキュータとして全ての作業を負える」を反映（この決定記録以外の箇面に model 名として Laguna は使いません）。KAT・Bonsai の route 名と alive は 206 の catalog と Gateway 一覧（read-only）で確認済み。
 
-| 役割 | 207 実設定（出発点） | model_family | 備考 |
+| 役割 | model | 種別 | 権限 |
 | --- | --- | --- | --- |
-| default | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | kat | 実装 |
-| worker | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | kat | 実装 |
-| worker_qwen | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | kat | 旧名。LLM 旧表では Muse-Glimmer |
-| explorer | `laguna--rx6800x2` | laguna | 読み取り専用。207 では `enabled = false` |
-| verifier | `laguna--rx6800x2` | laguna | 同上 |
-| analyst | `laguna--rx6800x2` | laguna | 同上 |
-| advisor | `gpt-6.1-sol`（provider `openai`） | sol | Codex/OpenAI 相談役。読み取り専用 |
+| （主＝オーケストレータ） | `qwen38-flash--rtx5060` | 主 | allowlist 25、書き込み可 |
+| default | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | エグゼキュータ | 実装（apply_patch 可） |
+| worker | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | エグゼキュータ | 実装（apply_patch 可） |
+| worker_qwen | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | エグゼキュータ | 実装（apply_patch 可）。名前と中身が合わないので扱いをオーナー判断待ち |
+| worker_bonsai | `ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3` | エグゼキュータ | 実装（worker と同じ） |
+| explorer | `ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3` | エグゼキュータ | 読み取り専用 |
+| verifier | `ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3` | エグゼキュータ | 検証（require_check） |
+| analyst | `ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3` | エグゼキュータ | 読み取り専用 |
+| advisor | `gpt-6.1-sol`（provider `openai`） | アドバイザー | 読み取り専用 |
+
+explorer/verifier/analyst は 207 実設定では `enabled = false` だったが、正本では有効（`enabled = false` を外した）。権限制限（read_only・allowlist・guard）はそのまま。
 
 ## 206・207 への配布手順（案・未実施）
 

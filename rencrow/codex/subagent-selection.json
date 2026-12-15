@@ -1,7 +1,7 @@
 {
   "schema_version": "rencrow-subagent-selection/v1",
-  "revision": "switch-core-canonical-20261215-r1",
-  "evidence_ref": "2026-12-15 実測: 207 ~/.codex-switch/roles/（稼働中）。役割→モデルの対応はオーナー未決定のため暫定。RenCrow_LLM examples/codex/subagent-selection.json の旧対応（worker_qwen/explorer/verifier→Muse-Glimmer）とは異なる。決定時にこの表だけ差し替える。",
+  "revision": "switch-core-canonical-20261215-r2",
+  "evidence_ref": "2026-12-15 オーナー決定「Lagunaは存在しません。Bonsaiに入れ替えて。BonsaiとKATはエグゼキュータとして全ての作業を負える」に従い、実体のない旧モデル枠を Bonsai（ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3）へ差し替えた。route 名・alive は 206 の ~/.codex/rencrow-model-catalog.json と Gateway の一覧（read-only）で確認。role quality remains unmeasured. The OpenAI advisor role is explicit in its role file and is not checked against this local route policy.",
   "roles": {
     "default": {
       "model_route": "kat-coder25-35b-a3b-philadelphia--rx6800x2",
@@ -22,21 +22,21 @@
       "unavailable_policy": "disable_role"
     },
     "explorer": {
-      "model_route": "laguna--rx6800x2",
+      "model_route": "ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3",
       "status": "provisional",
-      "model_family": "laguna",
+      "model_family": "bonsai",
       "unavailable_policy": "disable_role"
     },
     "verifier": {
-      "model_route": "laguna--rx6800x2",
+      "model_route": "ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3",
       "status": "provisional",
-      "model_family": "laguna",
+      "model_family": "bonsai",
       "unavailable_policy": "disable_role"
     },
     "analyst": {
-      "model_route": "laguna--rx6800x2",
+      "model_route": "ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3",
       "status": "provisional",
-      "model_family": "laguna",
+      "model_family": "bonsai",
       "unavailable_policy": "disable_role"
     },
     "advisor": {
@@ -44,6 +44,12 @@
       "status": "provisional",
       "model_family": "sol",
       "provider": "openai",
+      "unavailable_policy": "disable_role"
+    },
+    "worker_bonsai": {
+      "model_route": "ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3",
+      "status": "provisional",
+      "model_family": "bonsai",
       "unavailable_policy": "disable_role"
     }
   }
