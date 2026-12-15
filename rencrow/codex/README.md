@@ -47,6 +47,8 @@ RenCrow_LLM 側は「ひな形を読み、placeholder を解決して各マシ�
 | analyst | `ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3` | エグゼキュータ | 読み取り専用 |
 | advisor | `gpt-6.1-sol`（provider `openai`） | アドバイザー | 読み取り専用 |
 
+role file は必ず `model = ...` の行で始める（RenCrow_LLM の launcher はこの形でだけ route を解決する）。`subagent-selection.json` には Gateway の local route を使う role だけを入れる。advisor のような cloud role（`model_provider = "openai"`）は表に入れない。表に入れると launcher が「Gateway に無い route」として role を無効にするため。fork-ci の `check_codex_config.py` がこの2点を検査する。
+
 explorer/verifier/analyst は 207 実設定では `enabled = false` だったが、正本では有効（`enabled = false` を外した）。権限制限（read_only・allowlist・guard）はそのまま。
 
 オーナー決定（2026-12-15）で `worker_qwen` は削除し `worker` に統合した。role file・上の対応表・ひな形の `[agents.*]` から削除済み（実配置へは次の段階で反映する）。

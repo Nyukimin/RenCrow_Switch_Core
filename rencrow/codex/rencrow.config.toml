@@ -185,4 +185,3 @@ default_tools_approval_mode = "approve"
 [tui]
 fullscreen_transcript = true
 alternate_screen = "always"
-screen_reader_detection_done = true

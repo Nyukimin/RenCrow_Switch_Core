@@ -69,7 +69,25 @@ def main() -> int:
             failures.append(f"{SELECTION}: roles is not an object")
             sel_roles = {}
 
-    for name in sorted(set(role_files) - set(sel_roles)):
+    # model 行は先頭（launcher がこの形でだけ route を解決する）。
+    for name, path in role_files.items():
+        if not path.read_text(encoding="utf-8").startswith("model = "):
+            failures.append(f"{ROLES_DIR}/{name}.toml must start with its model line")
+    # cloud role（model_provider が rencrow 以外）は local route 表に入れない。
+    # launcher は表にある role の route が Gateway に無いと role を無効にするため。
+    cloud_roles = {
+        name for name, path in role_files.items()
+        if toml_files[path].get("model_provider") not in (None, LOCAL_PROVIDER)
+    }
+    for name in sorted(cloud_roles):
+        provider = toml_files[role_files[name]].get("model_provider")
+        prefix = PROVIDER_MODEL_PREFIX.get(provider)
+        model = toml_files[role_files[name]].get("model") or ""
+        if prefix is None or not model.startswith(prefix):
+            failures.append(f"cloud role {name}: provider {provider!r} with model {model!r} is not allowed")
+        if name in sel_roles:
+            failures.append(f"cloud role {name} must stay outside {SELECTION}")
+    for name in sorted(set(role_files) - set(sel_roles) - cloud_roles):
         failures.append(f"role file {ROLES_DIR}/{name}.toml has no entry in {SELECTION}")
     for name in sorted(set(sel_roles) - set(role_files)):
         failures.append(f"{SELECTION} role {name} has no {ROLES_DIR}/{name}.toml")

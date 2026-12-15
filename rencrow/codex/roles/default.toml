@@ -1,7 +1,6 @@
-# RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
-# 役割→モデルの対応は未決定のため差し替え対象。配る際はバックアップ後にコピーする。
 model = "kat-coder25-35b-a3b-philadelphia--rx6800x2"
-# RenCrow route resolution: requested=kat-coder25-35b-a3b-philadelphia--rx6800x2 effective=kat-coder25-35b-a3b-philadelphia--rx6800x2 reason=requested_route_live
+# RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
+# 役割→モデルの対応は 2026-12-15 のオーナー決定（KAT と Bonsai が実作業、Codex が相談役）。
 model_reasoning_effort = "high"
 # Selection basis: current RX6800 route and brief tool smoke only (provisional; role quality and native high-effort ability unmeasured; old-model measurements do not transfer).
 # Native, host-enforced progress contract (EXECUTION_GUARD.md).

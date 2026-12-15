@@ -1,6 +1,6 @@
-# RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
-# 役割→モデルの対応は未決定のため差し替え対象。配る際はバックアップ後にコピーする。
 model = "gpt-6.1-sol"
+# RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
+# 役割→モデルの対応は 2026-12-15 のオーナー決定（KAT と Bonsai が実作業、Codex が相談役）。
 model_provider = "openai"
 model_reasoning_effort = "high"
 # Codex advisor uses the existing Codex authentication and does not inherit Kuro's runtime identity or permissions.
