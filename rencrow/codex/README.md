@@ -28,7 +28,8 @@ RenCrow_LLM 側は「ひな形を読み、placeholder を解決して各マシ�
 | `/absolute/path/to/rencrow-model-catalog.json` | そのマシンのモデル一覧ファイルの絶対 path（`$CODEX_HOME` 配下）。ひな形にちょうど1回必要 | RenCrow_LLM（既存） |
 | `/absolute/path/to/.rencrow/mcp/rencrow_advisor.py` | advisor MCP サーバのスクリプト絶対 path | RenCrow_LLM（既存） |
 | `/absolute/path/to/.rencrow/mcp/rencrow_delegate.py` | delegate MCP（現行は無効。source から削除済みなので配備側で無効のまま） | RenCrow_LLM（既存） |
-| `/absolute/path/to/executor-model-policy.json` | advisor が読む executor 固定 policy file の絶対 path（`[mcp_servers.rencrow_advisor.env]` の `RENCROW_ADVISOR_EXECUTOR_POLICY_FILE`） | RenCrow_LLM（このキーの解決処理は未実装。案のみ） |
+
+executor 固定 policy（`executor-model-policy.json`、KAT・Bonsai の2つの実作業担当）はひな形に書かない。ホストごとの実ファイルとして、生成先の profile と同じ `$CODEX_HOME` に置く。置いてあれば RenCrow_LLM の `rencrow-llm codex-profile render` が、有効な `rencrow_advisor` に `[mcp_servers.rencrow_advisor.env]` の `RENCROW_ADVISOR_EXECUTOR_POLICY_FILE` を自動で足す（RenCrow_LLM e7fa06b）。置いていなければ advisor は従来どおりの動作。policy の書式と検査は RenCrow_LLM `examples/codex/mcp/EXECUTOR_POLICY.md` が正本。
 
 `[projects.*]` の trust 設定と `[tui]` はマシン個別なのでひな形に書かない。RenCrow_LLM 側の `preserveCodexLocalState` が既存値を保持する。
 
