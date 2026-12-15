@@ -1,6 +1,6 @@
 model = "ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3"
 # RenCrow Switch 設定の正本（Switch_Core 管理）。207 の実設定（2026-12-15 読取）を出発点。
-# 役割→モデルの対応は差し替え対象。配る際はバックアップ後にコピーする。
+# 役割→モデルの対応は 2026-12-15 のオーナー決定（KAT と Bonsai が実作業、Codex が相談役）。
 model_reasoning_effort = "high"
 # Selection basis: current RX6800 route and brief tool smoke only (provisional; role quality and native high-effort ability unmeasured; old-model measurements do not transfer).
 # Native, host-enforced progress contract (EXECUTION_GUARD.md).
