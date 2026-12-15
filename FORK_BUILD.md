@@ -61,6 +61,23 @@ cargo +1.95.0 build --locked --profile fork-deploy -j 2 -p codex-cli --bin codex
 完全なrollback保証にならないため、backupと実resume確認を省略しない。
 
 
+## 設定の正本の配布（2026-12-15から）
+
+Switch の設定の正本はこの repository の `rencrow/codex/` に置く（[rencrow/codex/README.md](rencrow/codex/README.md)）。
+206 と 207 は同じ設定を使い、Switch 単体で使う場合と RenCrow から使う場合で設定は変えない。Workspace には置かない。
+RenCrow_LLM の `examples/codex/`（ひな形・roles/・subagent-selection.json）は正本から決定的に生成した写しで、
+`install.sh` と launcher の asset 契約はそのまま維持する。正本の内容を変えたら、写しを再生成して照合する。
+
+配る流れは上の「接続と復旧」と同じ順にする。
+
+1. 対象マシンの既存設定（`rencrow.config.toml`、`roles/`）をバックアップする（既存ファイルを削除しない）
+2. 正本のひな形と `roles/` をコピーし、RenCrow_LLM 側の解決処理で placeholder（モデル一覧・advisor MCP・executor policy の絶対 path）を解いて書き出す
+3. 稼働中の session を黙って止めない。停止対象と順序を決めてから再起動する
+4. 確認: 起動後の role 解決結果・許可 tool・読み取り専用制限・advisor MCP
+
+ひな形は placeholder のまま置き、マシン固有 path は各マシンで解決する。206 の現行実配置（`~/.codex/`）はまだ placeholder のままなので、この手順で配るまで正本との同期は未実施扱いとする。
+構文と役割→モデル対応の検査は `.github/fork-ci/check_codex_config.py`（fork-ci の (d)）で行う。
+
 ## 別系統の入力記録を試験する場合
 
 `codex-cli`の`codex`と`rencrow-compaction`を同じrevisionからbuildする。
@@ -123,6 +140,7 @@ Rust 1.95.0、lockfile維持、`fork-deploy` profileでdarwin/arm64へnative bui
   認証の認識は確認済みだが、この試験はOpenAI modeの実inferenceや既存Linux threadの移植受入を含まない。
 - 配備templateはadvisor MCPの実pathを解決した。sourceから削除済みの旧delegate MCP参照は
   配備側で無効とし、advisorのinitialize／tools/listとTUIからの起動を確認した。
+  この path 解決は207配備時の記録。現在のひな形（`rencrow/codex/rencrow.config.toml`）は placeholder のまま置き、各マシンで解決する（206 の現行実配置も placeholder のまま）。
 
 利用者が作業directoryから新しいsessionを開く場合は`codex-switch rencrow-safe --new`を使用する。
 CLIはSSH terminalから必要時に起動する。GatewayとBackendの自動起動は各service managerが所有する。

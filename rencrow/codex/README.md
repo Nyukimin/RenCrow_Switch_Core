@@ -41,7 +41,6 @@ RenCrow_LLM 側は「ひな形を読み、placeholder を解決して各マシ�
 | （主＝オーケストレータ） | `qwen38-flash--rtx5060` | 主 | allowlist 25、書き込み可 |
 | default | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | エグゼキュータ | 実装（apply_patch 可） |
 | worker | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | エグゼキュータ | 実装（apply_patch 可） |
-| worker_qwen | `kat-coder25-35b-a3b-philadelphia--rx6800x2` | エグゼキュータ | 実装（apply_patch 可）。名前と中身が合わないので扱いをオーナー判断待ち |
 | worker_bonsai | `ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3` | エグゼキュータ | 実装（worker と同じ） |
 | explorer | `ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3` | エグゼキュータ | 読み取り専用 |
 | verifier | `ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3` | エグゼキュータ | 検証（require_check） |
@@ -49,6 +48,8 @@ RenCrow_LLM 側は「ひな形を読み、placeholder を解決して各マシ�
 | advisor | `gpt-6.1-sol`（provider `openai`） | アドバイザー | 読み取り専用 |
 
 explorer/verifier/analyst は 207 実設定では `enabled = false` だったが、正本では有効（`enabled = false` を外した）。権限制限（read_only・allowlist・guard）はそのまま。
+
+オーナー決定（2026-12-15）で `worker_qwen` は削除し `worker` に統合した。role file・上の対応表・ひな形の `[agents.*]` から削除済み（実配置へは次の段階で反映する）。
 
 ## 206・207 への配布手順（案・未実施）
 

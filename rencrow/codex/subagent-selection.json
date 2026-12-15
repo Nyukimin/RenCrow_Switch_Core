@@ -1,7 +1,7 @@
 {
   "schema_version": "rencrow-subagent-selection/v1",
-  "revision": "switch-core-canonical-20261215-r2",
-  "evidence_ref": "2026-12-15 オーナー決定「Lagunaは存在しません。Bonsaiに入れ替えて。BonsaiとKATはエグゼキュータとして全ての作業を負える」に従い、実体のない旧モデル枠を Bonsai（ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3）へ差し替えた。route 名・alive は 206 の ~/.codex/rencrow-model-catalog.json と Gateway の一覧（read-only）で確認。role quality remains unmeasured. The OpenAI advisor role is explicit in its role file and is not checked against this local route policy.",
+  "revision": "switch-core-canonical-20261215-r3",
+  "evidence_ref": "2026-12-15 オーナー決定「Lagunaは存在しません。Bonsaiに入れ替えて。BonsaiとKATはエグゼキュータとして全ての作業を負える」に従い、実体のない旧モデル枠を Bonsai（ternary-bonsai-2-5-27b-q2-0--rx6800-vulkan3）へ差し替えた。route 名・alive は 206 の ~/.codex/rencrow-model-catalog.json と Gateway の一覧（read-only）で確認。同じくオーナー決定で worker_qwen を削除し worker に統合した（role file・この表・ひな形の agents から削除）。role quality remains unmeasured. The OpenAI advisor role is explicit in its role file and is not checked against this local route policy.",
   "roles": {
     "default": {
       "model_route": "kat-coder25-35b-a3b-philadelphia--rx6800x2",
@@ -10,12 +10,6 @@
       "unavailable_policy": "disable_role"
     },
     "worker": {
-      "model_route": "kat-coder25-35b-a3b-philadelphia--rx6800x2",
-      "status": "provisional",
-      "model_family": "kat",
-      "unavailable_policy": "disable_role"
-    },
-    "worker_qwen": {
       "model_route": "kat-coder25-35b-a3b-philadelphia--rx6800x2",
       "status": "provisional",
       "model_family": "kat",

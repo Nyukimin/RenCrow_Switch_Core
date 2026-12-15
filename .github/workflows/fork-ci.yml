@@ -105,3 +105,9 @@ jobs:
           filter="$(awk 'NF{printf "%stest(%s)",(n++?" or ":""),$0}' ../.github/fork-ci/fork-tests-app-server.txt)"
           test -n "$filter"
           cargo nextest run --locked --no-fail-fast --test-threads 6 -p codex-app-server --cargo-profile dev-small -E "$filter"
+
+      # (d) Switch所有の設定資産（rencrow/codex/）の構文・role対応検査。上流の設定は対象にしない。
+      - name: "(d) Switch config assets: syntax and role mapping"
+        run: |
+          set -euo pipefail
+          python3 .github/fork-ci/check_codex_config.py

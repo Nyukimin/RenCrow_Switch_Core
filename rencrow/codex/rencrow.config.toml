@@ -79,7 +79,7 @@ enabled = false
 # config_file resolves against the file that declares it.
 # 役割→モデル（2026-12-15 オーナー決定）: オーケストレータ（主）= qwen38-flash--rtx5060、
 # アドバイザー advisor = gpt-6.1-sol（openai）。KAT と Bonsai はどちらも全ての作業を負える
-# エグゼキュータ。default/worker/worker_qwen = KAT、worker_bonsai = Bonsai、
+# エグゼキュータ。default/worker = KAT、worker_bonsai = Bonsai、
 # explorer/verifier/analyst = Bonsai（権限制限は各 roles/*.toml のまま）。
 [agents.default]
 description = "実作業担当（KAT）。agent_type を省いた spawn はこの役割になる（worker と同じ許可）。"
@@ -88,10 +88,6 @@ config_file = "./roles/default.toml"
 [agents.worker]
 description = "実作業担当（KAT）。実装・ファイル記入・コマンド実行などの実作業に使う。"
 config_file = "./roles/worker.toml"
-
-[agents.worker_qwen]
-description = "実作業担当（KAT executor）。workerと同じ実装権限を持つ。"
-config_file = "./roles/worker_qwen.toml"
 
 [agents.worker_bonsai]
 description = "実作業担当（Bonsai executor）。worker と同じ実装権限を持つ。"
@@ -190,4 +186,3 @@ default_tools_approval_mode = "approve"
 fullscreen_transcript = true
 alternate_screen = "always"
 screen_reader_detection_done = true
-
